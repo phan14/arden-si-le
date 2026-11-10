@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Quản Lý Đơn Hàng May Mặc - Thời Trang Thiên Ân</title>
+    <meta name="description" content="Hệ thống quản lý đơn hàng gia công may mặc Thời Trang Thiên Ân chuyên nghiệp, theo dõi tiến độ sản xuất, đợt xuất gộp VAT, công nợ và in ấn chứng từ." />
+    <meta property="og:title" content="Quản Lý Đơn Hàng May Mặc - Thời Trang Thiên Ân" />
+    <meta property="og:description" content="Hệ thống quản lý đơn hàng gia công may mặc Thời Trang Thiên Ân chuyên nghiệp, theo dõi tiến độ sản xuất, đợt xuất gộp VAT, công nợ và in ấn chứng từ." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" crossorigin="anonymous">
+  </head>
+  <body>
+    <div id="root"></div>
+    <script>
+      // Disable React 19 UserTiming profiling in dev iframe to prevent cross-origin frame traversal errors (SecurityError)
+      if (typeof console !== 'undefined' && console.timeStamp) {
+        try {
+          delete console.timeStamp;
+        } catch {
+          console.timeStamp = undefined;
+        }
+      }
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+

@@ -1,0 +1,8 @@
+{
+  "name": "Remix Quản Lý Đơn Hàng May Mặc - khách sỉ",
+  "description": "Hệ thống quản lý đơn hàng xưởng may chuyên nghiệp, theo dõi tiến độ sản xuất, đợt xuất gộp VAT, công nợ và in ấn phiếu giao hàng.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

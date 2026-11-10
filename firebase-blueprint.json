@@ -1,0 +1,49 @@
+{
+  "entities": {
+    "Order": {
+      "title": "Order",
+      "description": "Garment manufacturing order record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Order code e.g. DN1" },
+        "customerCode": { "type": "string", "description": "Customer code e.g. KH001" },
+        "customerName": { "type": "string", "description": "Customer name e.g. Ngọc Việt" },
+        "orderDate": { "type": "string", "description": "Date ordered YYYY-MM-DD" },
+        "startDate": { "type": "string", "description": "Production start date YYYY-MM-DD" },
+        "durationDays": { "type": "number", "description": "Completion days excluding Sundays" },
+        "deadline": { "type": "string", "description": "Calculated delivery deadline YYYY-MM-DD" },
+        "isConfirmed": { "type": "boolean", "description": "Whether order is confirmed" },
+        "productName": { "type": "string", "description": "Name of the apparel item" },
+        "vatBatch": { "type": "string", "description": "VAT batch aggregation e.g. Đợt 1" },
+        "material": { "type": "string", "description": "Fabric material e.g. JEAN, KATE" },
+        "category": { "type": "string", "description": "Category e.g. Áo or Quần" },
+        "color": { "type": "string", "description": "Color" },
+        "size": { "type": "string", "description": "Size" },
+        "orderQty": { "type": "number", "description": "Quantity ordered" },
+        "deliveredQty": { "type": "number", "description": "Actual delivered quantity" },
+        "unitPrice": { "type": "number", "description": "Unit price in VND" },
+        "newPrice": { "type": "string", "description": "Adjusted unit price or note" },
+        "estimatedTotal": { "type": "number", "description": "Estimated total orderQty * unitPrice" },
+        "actualTotal": { "type": "number", "description": "Actual total deliveredQty * unitPrice" },
+        "vatAmount": { "type": "number", "description": "VAT tax amount" },
+        "totalWithVat": { "type": "number", "description": "Total payment with VAT" },
+        "notes": { "type": "string", "description": "Order notes" },
+        "inputStatus": { "type": "string", "description": "Input status" },
+        "autoStatus": { "type": "string", "description": "Calculated status" },
+        "vatRate": { "type": "number", "description": "VAT rate decimal e.g. 0.08, 0.13" },
+        "deposit": { "type": "number", "description": "Deposit collected 50%" },
+        "remainingDebt": { "type": "number", "description": "Remaining debt" },
+        "year": { "type": "number", "description": "Year of order" },
+        "month": { "type": "number", "description": "Month of order" },
+        "vatInvoiceStatus": { "type": "string", "description": "VAT invoice status e.g. Chờ xuất gộp" }
+      },
+      "required": ["id", "customerName", "productName", "orderQty", "unitPrice"]
+    }
+  },
+  "firestore": {
+    "/orders/{orderId}": {
+      "schema": "Order",
+      "description": "Collection of garment manufacturing orders"
+    }
+  }
+}
