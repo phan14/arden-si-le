@@ -3,6 +3,7 @@ import {
   signOut,
   GoogleAuthProvider,
   onAuthStateChanged,
+  browserPopupRedirectResolver,
   User,
 } from 'firebase/auth';
 import { auth, app } from '../firebase';
@@ -17,6 +18,7 @@ const OAUTH_CLIENT_ID = (firebaseConfig as any).oAuthClientId || '645825537601-2
 
 const provider = new GoogleAuthProvider();
 SCOPES.forEach((scope) => provider.addScope(scope));
+provider.setCustomParameters({ prompt: 'select_account' });
 
 const TOKEN_KEY = 'g_access_token_v2';
 const TOKEN_EXPIRY_KEY = 'g_access_token_expires_at_v2';
@@ -245,12 +247,12 @@ export const initAuth = (
 };
 
 /**
- * Perform Google sign-in with popup and obtain access token (with automatic GIS fallback)
+ * Perform Google sign-in with Firebase Auth popup and obtain OAuth access token
  */
 export const googleSignIn = async (): Promise<{ user: GoogleUserInfo; accessToken: string } | null> => {
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, provider);
+    const result = await signInWithPopup(auth, provider, browserPopupRedirectResolver);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     if (!credential?.accessToken) {
       throw new Error('Không nhận được mã truy cập (access token) từ Google Auth');
@@ -271,39 +273,38 @@ export const googleSignIn = async (): Promise<{ user: GoogleUserInfo; accessToke
 
     return { user: cleanUser, accessToken: cachedAccessToken };
   } catch (error: any) {
-    console.warn('Firebase Auth sign-in error code:', error?.code, error?.message);
+    console.warn('Firebase Auth sign-in error:', error?.code, error?.message);
 
-    // Fallback to Google Identity Services (GIS) Token Client when domain is unauthorized in Firebase Auth
     if (
       error?.code === 'auth/unauthorized-domain' ||
-      error?.code === 'auth/internal-error' ||
-      error?.code === 'auth/auth-domain-config-required' ||
       (error?.message && error.message.includes('unauthorized-domain'))
     ) {
-      console.info('Domain unauthorized in Firebase Auth. Retrying seamlessly via Google Identity Services...');
-      return await requestGisToken();
+      const currentHost = typeof window !== 'undefined' ? window.location.hostname : '';
+      throw new Error(
+        `Tên miền "${currentHost}" chưa được cấp quyền trong Firebase Authentication (Authorized domains). Vui lòng thêm tên miền này vào Firebase Console -> Authentication -> Settings -> Authorized domains.`
+      );
+    }
+
+    if (error?.code === 'auth/operation-not-allowed') {
+      throw new Error(
+        'Phương thức đăng nhập Google chưa được bật trong Firebase Authentication (Sign-in method).'
+      );
     }
 
     if (
       error?.code === 'auth/popup-closed-by-user' ||
       error?.code === 'auth/cancelled-popup-request'
     ) {
-      console.warn('Google sign-in popup closed by user or cancelled');
       throw new Error('Cửa sổ đăng nhập đã bị đóng trước khi hoàn tất.');
     }
+
     if (error?.code === 'auth/popup-blocked') {
-      console.warn('Google sign-in popup was blocked by browser');
-      throw new Error('Trình duyệt đã chặn cửa sổ bật lên (popup). Vui lòng cho phép popup để đăng nhập Google.');
+      throw new Error(
+        'Trình duyệt đã chặn cửa sổ bật lên (popup). Vui lòng cho phép popup để đăng nhập Google.'
+      );
     }
 
-    // Secondary fallback to GIS Token Client for any unhandled auth error
-    try {
-      console.info('Attempting GIS token client fallback...');
-      return await requestGisToken();
-    } catch (fallbackErr: any) {
-      console.warn('GIS fallback warning:', fallbackErr);
-      throw error;
-    }
+    throw new Error(error?.message || 'Đăng nhập Google không thành công. Vui lòng thử lại.');
   } finally {
     isSigningIn = false;
   }

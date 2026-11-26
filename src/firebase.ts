@@ -4,6 +4,7 @@ import {
   initializeAuth,
   getAuth,
   inMemoryPersistence,
+  browserPopupRedirectResolver,
   Auth,
 } from 'firebase/auth';
 import firebaseConfig from '../firebase-applet-config.json';
@@ -15,19 +16,16 @@ export const db = (firebaseConfig as any).firestoreDatabaseId
   ? getFirestore(app, (firebaseConfig as any).firestoreDatabaseId)
   : getFirestore(app);
 
-// Safe Firebase Auth singleton using inMemoryPersistence
-// This prevents IndexedDB transaction abort errors in iframe sandboxes
+// Safe Firebase Auth singleton using inMemoryPersistence + browserPopupRedirectResolver
+// Prevents IndexedDB / storage errors in iframe sandboxes while supporting signInWithPopup
 let authInstance: Auth;
 try {
-  authInstance = getAuth(app);
+  authInstance = initializeAuth(app, {
+    persistence: inMemoryPersistence,
+    popupRedirectResolver: browserPopupRedirectResolver,
+  });
 } catch {
-  try {
-    authInstance = initializeAuth(app, {
-      persistence: inMemoryPersistence,
-    });
-  } catch {
-    authInstance = getAuth(app);
-  }
+  authInstance = getAuth(app);
 }
 
 export const auth = authInstance;

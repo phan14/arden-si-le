@@ -6,15 +6,21 @@
       "type": "object",
       "properties": {
         "id": { "type": "string", "description": "Order code e.g. DN1" },
-        "customerCode": { "type": "string", "description": "Customer code e.g. KH001" },
-        "customerName": { "type": "string", "description": "Customer name e.g. Ngọc Việt" },
+        "customerCode": { "type": "string", "description": "Customer code e.g. KH02" },
+        "customerName": { "type": "string", "description": "Customer name" },
+        "customerType": { "type": "string", "description": "Khách Sỉ or Khách Lẻ" },
         "orderDate": { "type": "string", "description": "Date ordered YYYY-MM-DD" },
         "startDate": { "type": "string", "description": "Production start date YYYY-MM-DD" },
         "durationDays": { "type": "number", "description": "Completion days excluding Sundays" },
         "deadline": { "type": "string", "description": "Calculated delivery deadline YYYY-MM-DD" },
+        "dueDate": { "type": "string", "description": "Agreed payment due date YYYY-MM-DD" },
         "isConfirmed": { "type": "boolean", "description": "Whether order is confirmed" },
+        "productCode": { "type": "string", "description": "Customer-scoped product code" },
         "productName": { "type": "string", "description": "Name of the apparel item" },
+        "productImage": { "type": "string", "description": "Primary product image thumbnail" },
         "vatBatch": { "type": "string", "description": "VAT batch aggregation e.g. Đợt 1" },
+        "vatInvoiceId": { "type": "string", "description": "Linked VAT Invoice ID" },
+        "vatInvoiceNumber": { "type": "string", "description": "Linked VAT Invoice Number" },
         "material": { "type": "string", "description": "Fabric material e.g. JEAN, KATE" },
         "category": { "type": "string", "description": "Category e.g. Áo or Quần" },
         "color": { "type": "string", "description": "Color" },
@@ -24,26 +30,325 @@
         "unitPrice": { "type": "number", "description": "Unit price in VND" },
         "newPrice": { "type": "string", "description": "Adjusted unit price or note" },
         "estimatedTotal": { "type": "number", "description": "Estimated total orderQty * unitPrice" },
-        "actualTotal": { "type": "number", "description": "Actual total deliveredQty * unitPrice" },
+        "actualTotal": { "type": "number", "description": "Actual delivered total" },
         "vatAmount": { "type": "number", "description": "VAT tax amount" },
         "totalWithVat": { "type": "number", "description": "Total payment with VAT" },
         "notes": { "type": "string", "description": "Order notes" },
         "inputStatus": { "type": "string", "description": "Input status" },
         "autoStatus": { "type": "string", "description": "Calculated status" },
+        "deliveryStatus": { "type": "string", "description": "Chưa giao | Giao một phần | Đã giao đủ" },
         "vatRate": { "type": "number", "description": "VAT rate decimal e.g. 0.08, 0.13" },
-        "deposit": { "type": "number", "description": "Deposit collected 50%" },
-        "remainingDebt": { "type": "number", "description": "Remaining debt" },
+        "deposit": { "type": "number", "description": "Total paid amount synced for legacy compatibility" },
+        "paidAmount": { "type": "number", "description": "Total collected amount" },
+        "remainingDebt": { "type": "number", "description": "Remaining unpaid debt" },
+        "paymentStatus": { "type": "string", "description": "Chưa thanh toán | Thanh toán một phần | Đã thanh toán đủ" },
+        "debtStatus": { "type": "string", "description": "Không nợ | Còn nợ" },
+        "paymentMethod": { "type": "string", "description": "Tiền mặt | Chuyển khoản" },
+        "lastPaidAt": { "type": "string", "description": "Timestamp of last payment receipt" },
         "year": { "type": "number", "description": "Year of order" },
         "month": { "type": "number", "description": "Month of order" },
-        "vatInvoiceStatus": { "type": "string", "description": "VAT invoice status e.g. Chờ xuất gộp" }
+        "vatInvoiceStatus": { "type": "string", "description": "VAT invoice status" }
       },
       "required": ["id", "customerName", "productName", "orderQty", "unitPrice"]
+    },
+    "PaymentTransaction": {
+      "title": "PaymentTransaction",
+      "description": "Immutable customer payment transaction ledger entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "customerCode": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerType": { "type": "string" },
+        "amount": { "type": "number" },
+        "method": { "type": "string" },
+        "paidAt": { "type": "string" },
+        "confirmedBy": { "type": "string" },
+        "role": { "type": "string" },
+        "note": { "type": "string" },
+        "kind": { "type": "string" }
+      },
+      "required": ["id", "orderId", "amount", "method", "paidAt"]
+    },
+    "VatInvoice": {
+      "title": "VatInvoice",
+      "description": "Merged VAT invoice record linking multiple orders of the same customer",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "invoiceNumber": { "type": "string" },
+        "issuedAt": { "type": "string" },
+        "customerCode": { "type": "string" },
+        "customerName": { "type": "string" },
+        "customerTaxCode": { "type": "string" },
+        "orderIds": { "type": "array" },
+        "subtotal": { "type": "number" },
+        "vatRate": { "type": "number" },
+        "vatAmount": { "type": "number" },
+        "totalWithVat": { "type": "number" },
+        "status": { "type": "string" },
+        "createdBy": { "type": "string" }
+      },
+      "required": ["id", "invoiceNumber", "customerName", "orderIds", "totalWithVat"]
+    },
+    "DeliveryRecord": {
+      "title": "DeliveryRecord",
+      "description": "Individual batch delivery slip with per-delivery receivable debt",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "deliveryNumber": { "type": "string" },
+        "customerCode": { "type": "string" },
+        "customerName": { "type": "string" },
+        "orderIds": { "type": "array" },
+        "deliveryDate": { "type": "string" },
+        "totalQty": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "paidAmount": { "type": "number" },
+        "remainingDebt": { "type": "number" },
+        "paymentStatus": { "type": "string" }
+      },
+      "required": ["id", "deliveryNumber", "customerName", "totalAmount"]
+    },
+    "PaymentAllocation": {
+      "title": "PaymentAllocation",
+      "description": "Immutable mapping allocating a payment or advance to a delivery/order debt",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "paymentId": { "type": "string" },
+        "deliveryId": { "type": "string" },
+        "orderId": { "type": "string" },
+        "allocatedAmount": { "type": "number" },
+        "allocationMode": { "type": "string" }
+      },
+      "required": ["id", "paymentId", "orderId", "allocatedAmount"]
+    },
+    "CustomerAdvance": {
+      "title": "CustomerAdvance",
+      "description": "Customer prepayment or overpayment credit balance",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "paymentId": { "type": "string" },
+        "customerCode": { "type": "string" },
+        "customerName": { "type": "string" },
+        "originalAmount": { "type": "number" },
+        "usedAmount": { "type": "number" },
+        "remainingAmount": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["id", "paymentId", "customerName", "originalAmount"]
+    },
+    "SalesReturnRecord": {
+      "title": "SalesReturnRecord",
+      "description": "Customer sales return / defect return entry linked to orders and deliveries",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "deliveryId": { "type": "string" },
+        "customerCode": { "type": "string" },
+        "customerName": { "type": "string" },
+        "totalReturnedQty": { "type": "number" },
+        "returnedValueWithVat": { "type": "number" },
+        "debtReduced": { "type": "number" },
+        "advanceCreatedAmount": { "type": "number" }
+      },
+      "required": ["id", "orderId", "totalReturnedQty", "returnedValueWithVat"]
+    },
+    "ValueAdjustmentRecord": {
+      "title": "ValueAdjustmentRecord",
+      "description": "Post-delivery discount or surcharge adjustment record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "orderId": { "type": "string" },
+        "deliveryId": { "type": "string" },
+        "customerCode": { "type": "string" },
+        "customerName": { "type": "string" },
+        "amountDelta": { "type": "number" },
+        "previousTotalWithVat": { "type": "number" },
+        "newTotalWithVat": { "type": "number" }
+      },
+      "required": ["id", "orderId", "amountDelta"]
+    },
+    "Customer": {
+      "title": "Customer",
+      "description": "Wholesale or retail customer profile and custom product catalog",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "customerType": { "type": "string" },
+        "phone": { "type": "string" },
+        "address": { "type": "string" },
+        "taxCode": { "type": "string" },
+        "creditLimit": { "type": "number" },
+        "paymentTermDays": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "name"]
+    },
+    "SyncLog": {
+      "title": "SyncLog",
+      "description": "Audit log of bidirectional Google Sheets synchronization runs",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "syncId": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "direction": { "type": "string" },
+        "category": { "type": "string" },
+        "totalRecords": { "type": "number" },
+        "syncedCount": { "type": "number" },
+        "errorCount": { "type": "number" },
+        "status": { "type": "string" },
+        "operator": { "type": "string" },
+        "details": { "type": "string" }
+      },
+      "required": ["id", "timestamp", "direction", "status"]
+    },
+    "SyncQueueItem": {
+      "title": "SyncQueueItem",
+      "description": "Persistent offline/pending sync queue record with retry metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "syncId": { "type": "string" },
+        "entityType": { "type": "string" },
+        "recordId": { "type": "string" },
+        "action": { "type": "string" },
+        "status": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "retryCount": { "type": "number" },
+        "lastError": { "type": "string" }
+      },
+      "required": ["id", "entityType", "recordId", "action", "status"]
+    },
+    "SyncError": {
+      "title": "SyncError",
+      "description": "Rejected financial mutation or validation/API sync error",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "entityType": { "type": "string" },
+        "recordId": { "type": "string" },
+        "errorCode": { "type": "string" },
+        "errorMessage": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "required": ["id", "entityType", "recordId", "errorCode", "status"]
+    },
+    "SyncConflict": {
+      "title": "SyncConflict",
+      "description": "Detected concurrent edit conflict between ARDEN App and Google Sheets",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "entityType": { "type": "string" },
+        "recordId": { "type": "string" },
+        "recordName": { "type": "string" },
+        "fieldName": { "type": "string" },
+        "appUpdatedAt": { "type": "string" },
+        "sheetUpdatedAt": { "type": "string" },
+        "operator": { "type": "string" },
+        "resolution": { "type": "string" }
+      },
+      "required": ["id", "entityType", "recordId", "fieldName"]
+    },
+    "DataAudit": {
+      "title": "DataAudit",
+      "description": "Field-level synchronization and conflict resolution audit entry",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "entityType": { "type": "string" },
+        "recordId": { "type": "string" },
+        "action": { "type": "string" },
+        "changedBy": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["id", "entityType", "recordId", "action", "timestamp"]
+    },
+    "DataVersion": {
+      "title": "DataVersion",
+      "description": "Per-record synchronization version and baseline state ledger",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "entityType": { "type": "string" },
+        "recordId": { "type": "string" },
+        "appVersion": { "type": "number" },
+        "sheetVersion": { "type": "number" },
+        "lastSyncedAt": { "type": "string" },
+        "syncStatus": { "type": "string" }
+      },
+      "required": ["id", "entityType", "recordId"]
     }
   },
   "firestore": {
+    "/customers/{customerId}": {
+      "schema": "Customer",
+      "description": "Collection of customer profiles and custom product catalogs"
+    },
     "/orders/{orderId}": {
       "schema": "Order",
       "description": "Collection of garment manufacturing orders"
+    },
+    "/payments/{paymentId}": {
+      "schema": "PaymentTransaction",
+      "description": "Collection of payment transactions"
+    },
+    "/vat_invoices/{invoiceId}": {
+      "schema": "VatInvoice",
+      "description": "Collection of merged VAT invoices"
+    },
+    "/deliveries/{deliveryId}": {
+      "schema": "DeliveryRecord",
+      "description": "Collection of partial and full delivery slips with per-delivery debt"
+    },
+    "/payment_allocations/{allocationId}": {
+      "schema": "PaymentAllocation",
+      "description": "Collection of immutable payment-to-delivery allocation entries"
+    },
+    "/customer_advances/{advanceId}": {
+      "schema": "CustomerAdvance",
+      "description": "Collection of customer advance/overpayment balances"
+    },
+    "/sales_returns/{returnId}": {
+      "schema": "SalesReturnRecord",
+      "description": "Collection of sales return records"
+    },
+    "/value_adjustments/{adjustmentId}": {
+      "schema": "ValueAdjustmentRecord",
+      "description": "Collection of post-delivery value adjustment records"
+    },
+    "/sync_logs/{logId}": {
+      "schema": "SyncLog",
+      "description": "Synchronization execution logs"
+    },
+    "/sync_queue/{queueId}": {
+      "schema": "SyncQueueItem",
+      "description": "Persistent offline/pending sync queue items"
+    },
+    "/sync_errors/{errorId}": {
+      "schema": "SyncError",
+      "description": "Synchronization validation and financial guard errors"
+    },
+    "/sync_conflicts/{conflictId}": {
+      "schema": "SyncConflict",
+      "description": "Detected concurrent edit conflicts awaiting resolution"
+    },
+    "/data_audit/{auditId}": {
+      "schema": "DataAudit",
+      "description": "Audit log for sync mutations and conflict decisions"
+    },
+    "/data_versions/{versionId}": {
+      "schema": "DataVersion",
+      "description": "Version ledger tracking App and Sheet baselines"
     }
   }
 }

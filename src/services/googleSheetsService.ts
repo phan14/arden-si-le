@@ -6,6 +6,11 @@ import { getLocalCachedOrders } from './orderService';
 import { getLocalCachedCustomers, batchReplaceCustomers } from './customerService';
 import { extractCustomersFromOrders } from '../utils/customerProductUtils';
 import { handleTokenExpired } from './googleAuthService';
+import {
+  SHEET_TABS,
+  SHEET_HEADERS as ARDEN_SHEET_HEADERS,
+  customerToSheetRow,
+} from './twoWaySyncCore';
 
 export interface SpreadsheetInfo {
   id: string;
@@ -441,21 +446,30 @@ export async function pushCustomersToSheet(
     return { updatedRows: 0, actualSheetName: targetSheet };
   }
 
+  const isUnifiedArdenCustomerTab = targetSheet === SHEET_TABS.CUSTOMERS;
+  const activeHeaders = isUnifiedArdenCustomerTab
+    ? ARDEN_SHEET_HEADERS[SHEET_TABS.CUSTOMERS]
+    : CUSTOMER_SHEET_HEADERS;
+
   const rows: any[][] = [
-    CUSTOMER_SHEET_HEADERS,
-    ...customers.map((c) => [
-      c.id,
-      c.name,
-      c.phone || '',
-      c.address || '',
-      c.customerType || 'Khách Sỉ',
-      c.contactPerson || '',
-      c.notes || '',
-      (c.customProducts || []).map((p) => p.name).join(', '),
-    ]),
+    activeHeaders,
+    ...customers.map((c) =>
+      isUnifiedArdenCustomerTab
+        ? customerToSheetRow(c, 1)
+        : [
+            c.id,
+            c.name,
+            c.phone || '',
+            c.address || '',
+            c.customerType || 'Khách Sỉ',
+            c.contactPerson || '',
+            c.notes || '',
+            (c.customProducts || []).map((p) => p.name).join(', '),
+          ]
+    ),
   ];
 
-  const lastCol = colIndexToLetter(CUSTOMER_SHEET_HEADERS.length - 1);
+  const lastCol = colIndexToLetter(activeHeaders.length - 1);
   const rangeStr = `'${safeSheet}'!A1:${lastCol}${rows.length}`;
 
   const res = await fetch(
@@ -757,7 +771,7 @@ function getOrderFieldValue(order: Order, field: OrderFieldKey): any {
     case 'id': return order.id || '';
     case 'customerCode': return order.customerCode || '';
     case 'customerName': return order.customerName || '';
-    case 'customerType': return order.customerType || 'Khách sỉ';
+    case 'customerType': return order.customerType || 'Khách Sỉ';
     case 'orderDate': return order.orderDate || '';
     case 'startDate': return order.startDate || '';
     case 'durationDays': return order.durationDays ?? 14;
@@ -780,12 +794,12 @@ function getOrderFieldValue(order: Order, field: OrderFieldKey): any {
     case 'newPrice': return order.newPrice || '';
     case 'estimatedTotal': return order.estimatedTotal ?? 0;
     case 'actualTotal': return order.actualTotal ?? 0;
-    case 'vatRate': return order.vatRate ? Math.round(order.vatRate * 100) : 8;
-    case 'vatAmount': return order.vatAmount ?? 0;
-    case 'totalWithVat': return order.totalWithVat ?? 0;
-    case 'deposit': return order.deposit ?? 0;
-    case 'remainingDebt': return order.remainingDebt ?? 0;
-    case 'productionStage': return order.productionStage || (order.deliveredQty >= order.orderQty && order.orderQty > 0 ? 'Giao hàng' : (order.deposit === 0 ? 'Chưa cọc' : 'Đang may'));
+    case 'vatRate': return order.vatRate !== undefined ? Math.round(order.vatRate * 100) : 8;
+    case 'vatAmount': return order.inputStatus === 'Đã hủy' ? 0 : (order.vatAmount ?? 0);
+    case 'totalWithVat': return order.inputStatus === 'Đã hủy' ? 0 : (order.totalWithVat ?? 0);
+    case 'deposit': return order.paidAmount ?? order.deposit ?? 0;
+    case 'remainingDebt': return order.inputStatus === 'Đã hủy' ? 0 : (order.remainingDebt ?? 0);
+    case 'productionStage': return order.productionStage || (order.deliveredQty >= order.orderQty && order.orderQty > 0 ? 'Giao hàng' : ((order.paidAmount ?? order.deposit ?? 0) === 0 && order.customerType !== 'Khách Sỉ' ? 'Chưa cọc' : 'Đang may'));
     case 'inputStatus': return order.productionStage || order.inputStatus || (order.deliveredQty >= order.orderQty && order.orderQty > 0 ? 'Hoàn thành' : 'Đang SX');
     case 'vatInvoiceStatus': return order.vatInvoiceStatus || 'Chờ xuất gộp';
     case 'notes': return order.notes || '';
@@ -1002,37 +1016,73 @@ export async function pushOrdersToSheet(
     useHeaders.forEach((headerStr, colIdx) => {
       const field = mapHeaderToField(headerStr);
 
-      // Priority 1: Calculated financial columns ALWAYS use verified dynamic formulas for row r
+      const hasMultiItems = Array.isArray(o.items) && o.items.length > 0;
+      const isCancelled = o.inputStatus === 'Đã hủy';
+      const hasAdj = Boolean(o.adjustmentAmount && o.adjustmentAmount !== 0);
+
+      // Priority 1: Calculated financial columns match Data Core accounting rules ("Giao tới đâu tính nợ tới đó")
       if (field === 'estimatedTotal') {
         const ordQtyCol = colLetterMap['orderQty'];
         const priceCol = colLetterMap['unitPrice'];
-        row[colIdx] = ordQtyCol && priceCol ? `=${ordQtyCol}${r}*${priceCol}${r}` : (o.estimatedTotal ?? 0);
+        row[colIdx] =
+          !hasMultiItems && ordQtyCol && priceCol
+            ? `=${ordQtyCol}${r}*${priceCol}${r}`
+            : (o.estimatedTotal ?? 0);
       } else if (field === 'actualTotal') {
-        const delQtyCol = colLetterMap['deliveredQty'];
-        const priceCol = colLetterMap['unitPrice'];
-        const newPriceCol = colLetterMap['newPrice'];
-        const ordQtyCol = colLetterMap['orderQty'];
-        if (delQtyCol && priceCol) {
-          if (newPriceCol && o.newPrice && Number(o.newPrice) > 1000) {
-            row[colIdx] = `=IF(${delQtyCol}${r}>0, ${delQtyCol}${r}*${newPriceCol}${r}, ${ordQtyCol ? `${ordQtyCol}${r}*${newPriceCol}${r}` : 0})`;
-          } else {
-            row[colIdx] = `=IF(${delQtyCol}${r}>0, ${delQtyCol}${r}*${priceCol}${r}, ${ordQtyCol ? `${ordQtyCol}${r}*${priceCol}${r}` : 0})`;
-          }
+        if (isCancelled) {
+          row[colIdx] = 0;
+        } else if (hasMultiItems || hasAdj) {
+          row[colIdx] = o.actualTotal ?? 0;
         } else {
-          row[colIdx] = o.actualTotal ?? o.estimatedTotal ?? 0;
+          const delQtyCol = colLetterMap['deliveredQty'];
+          const priceCol = colLetterMap['unitPrice'];
+          const newPriceCol = colLetterMap['newPrice'];
+          if (delQtyCol && priceCol) {
+            if (newPriceCol && o.newPrice && Number(o.newPrice) > 1000) {
+              row[colIdx] = `=IF(${delQtyCol}${r}>0, ${delQtyCol}${r}*${newPriceCol}${r}, 0)`;
+            } else {
+              row[colIdx] = `=IF(${delQtyCol}${r}>0, ${delQtyCol}${r}*${priceCol}${r}, 0)`;
+            }
+          } else {
+            row[colIdx] = o.actualTotal ?? 0;
+          }
         }
       } else if (field === 'vatAmount') {
-        const actCol = colLetterMap['actualTotal'];
-        const rateCol = colLetterMap['vatRate'];
-        row[colIdx] = actCol && rateCol ? `=IF(${actCol}${r}>0, ROUND(${actCol}${r}*IF(${rateCol}${r}>1, ${rateCol}${r}/100, ${rateCol}${r}), 0), 0)` : (o.vatAmount ?? 0);
+        if (isCancelled) {
+          row[colIdx] = 0;
+        } else {
+          const actCol = colLetterMap['actualTotal'];
+          const rateCol = colLetterMap['vatRate'];
+          row[colIdx] =
+            actCol && rateCol
+              ? `=IF(${actCol}${r}>0, ROUND(${actCol}${r}*IF(${rateCol}${r}>1, ${rateCol}${r}/100, ${rateCol}${r}), 0), 0)`
+              : (o.vatAmount ?? 0);
+        }
       } else if (field === 'totalWithVat') {
-        const actCol = colLetterMap['actualTotal'];
-        const vatCol = colLetterMap['vatAmount'];
-        row[colIdx] = actCol && vatCol ? `=${actCol}${r}+${vatCol}${r}` : (o.totalWithVat ?? 0);
+        if (isCancelled) {
+          row[colIdx] = 0;
+        } else if (hasAdj) {
+          const actCol = colLetterMap['actualTotal'];
+          const vatCol = colLetterMap['vatAmount'];
+          row[colIdx] =
+            actCol && vatCol
+              ? `=MAX(0, ${actCol}${r}+${vatCol}${r}+(${o.adjustmentAmount || 0}))`
+              : (o.totalWithVat ?? 0);
+        } else {
+          const actCol = colLetterMap['actualTotal'];
+          const vatCol = colLetterMap['vatAmount'];
+          row[colIdx] =
+            actCol && vatCol ? `=IF(${actCol}${r}>0, ${actCol}${r}+${vatCol}${r}, 0)` : (o.totalWithVat ?? 0);
+        }
       } else if (field === 'remainingDebt') {
-        const totCol = colLetterMap['totalWithVat'];
-        const depCol = colLetterMap['deposit'];
-        row[colIdx] = totCol && depCol ? `=${totCol}${r}-${depCol}${r}` : (o.remainingDebt ?? 0);
+        if (isCancelled) {
+          row[colIdx] = 0;
+        } else {
+          const totCol = colLetterMap['totalWithVat'];
+          const depCol = colLetterMap['deposit'];
+          row[colIdx] =
+            totCol && depCol ? `=MAX(0, ${totCol}${r}-${depCol}${r})` : (o.remainingDebt ?? 0);
+        }
       }
       // Priority 2: Standard mapped fields ALWAYS reflect the exact value from the App Order (Create / Edit / Delete)
       else if (field) {
@@ -1415,6 +1465,11 @@ export async function pullOrdersFromSheet(
       ? (rawInvoiceStatus as Order['vatInvoiceStatus'])
       : 'Chờ xuất gộp';
 
+    const hasDepositCell = colMap['deposit'] !== undefined && String(getValue('deposit', '')).trim() !== '';
+    const effectivePaid = hasDepositCell
+      ? deposit
+      : (localMatch?.paidAmount ?? localMatch?.deposit ?? 0);
+
     const nowIso = new Date().toISOString();
     const rawOrder: Partial<Order> = {
       id: finalId,
@@ -1425,9 +1480,14 @@ export async function pullOrdersFromSheet(
       startDate,
       durationDays,
       deadline,
+      dueDate: localMatch?.dueDate,
       isConfirmed: String(getValue('isConfirmed', '')).trim() ? isConfirmed : (localMatch ? localMatch.isConfirmed : isConfirmed),
+      productCode: localMatch?.productCode,
       productName,
+      productImage: localMatch?.productImage,
       vatBatch,
+      vatInvoiceId: localMatch?.vatInvoiceId,
+      vatInvoiceNumber: localMatch?.vatInvoiceNumber,
       material,
       category,
       color,
@@ -1436,13 +1496,21 @@ export async function pullOrdersFromSheet(
       deliveredQty: resolvedDeliveredQty,
       unitPrice,
       newPrice,
-      deposit,
+      deposit: effectivePaid,
+      paidAmount: effectivePaid,
+      paymentMethod: localMatch?.paymentMethod,
+      lastPaidAt: localMatch?.lastPaidAt,
+      paymentNote: localMatch?.paymentNote,
       notes,
       vatRate,
       inputStatus: resolvedInputStatus,
       productionStage: resolvedStage,
       autoStatus: resolvedDeliveredQty >= orderQty && resolvedDeliveredQty > 0 ? 'Đã giao' : (resolvedInputStatus === 'Hoàn thành' ? 'Đã giao' : 'Đang SX'),
-      vatInvoiceStatus: ['Chờ xuất gộp', 'Đã xuất gộp', 'Chưa xuất'].includes(vatInvoiceStatus) ? vatInvoiceStatus : 'Chờ xuất gộp',
+      vatInvoiceStatus: localMatch?.vatInvoiceId
+        ? 'Đã xuất gộp'
+        : ['Chờ xuất gộp', 'Đã xuất gộp', 'Chưa xuất'].includes(vatInvoiceStatus)
+        ? vatInvoiceStatus
+        : 'Chờ xuất gộp',
       updatedAt: nowIso,
     };
 

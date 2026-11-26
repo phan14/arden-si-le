@@ -10,16 +10,30 @@ import {
 import { db } from '../firebase';
 import { Customer } from '../types/order';
 import { INITIAL_CUSTOMERS } from '../data/seedCustomers';
+import { stripUndefined } from '../utils/firestoreSanitize';
+import { chunkArray } from '../utils/orderCalculations';
+import {
+  enqueueOfflineSync,
+  getOfflineSyncQueue,
+  isNavigatorOffline,
+} from './orderService';
+import {
+  getCollectionCacheSync,
+  setCollectionCache,
+  hasCollectionCache,
+} from '../utils/localCacheDb';
 export { INITIAL_CUSTOMERS };
 
-const LOCAL_STORAGE_KEY = 'garment_customers_cache_v1';
+export const CUSTOMERS_CACHE_KEY = 'garment_customers_cache_v1';
 const CUSTOMERS_COLLECTION = 'customers';
 
 const DELETED_CUST_IDS_KEY = 'garment_deleted_customer_ids';
 
 const recentlyDeletedCustomerIds: Set<string> = (() => {
   try {
-    const raw = sessionStorage.getItem(DELETED_CUST_IDS_KEY);
+    const raw =
+      localStorage.getItem(DELETED_CUST_IDS_KEY) ||
+      sessionStorage.getItem(DELETED_CUST_IDS_KEY);
     if (raw) {
       const arr = JSON.parse(raw);
       if (Array.isArray(arr)) return new Set<string>(arr);
@@ -30,18 +44,23 @@ const recentlyDeletedCustomerIds: Set<string> = (() => {
 
 function persistDeletedCustomerIds() {
   try {
-    sessionStorage.setItem(DELETED_CUST_IDS_KEY, JSON.stringify(Array.from(recentlyDeletedCustomerIds)));
+    localStorage.setItem(
+      DELETED_CUST_IDS_KEY,
+      JSON.stringify(Array.from(recentlyDeletedCustomerIds))
+    );
   } catch {}
 }
 
 export function getLocalCachedCustomers(): Customer[] {
   try {
-    const raw = localStorage.getItem(LOCAL_STORAGE_KEY);
-    if (raw !== null) {
-      const parsed = JSON.parse(raw);
+    if (hasCollectionCache(CUSTOMERS_CACHE_KEY)) {
+      const parsed = getCollectionCacheSync<Customer[]>(CUSTOMERS_CACHE_KEY);
       if (Array.isArray(parsed)) {
-        return (parsed as Customer[]).filter(
-          (c) => c.id !== 'KH001' && !c.name?.toLowerCase().includes('ngọc việt') && !recentlyDeletedCustomerIds.has(c.id)
+        return parsed.filter(
+          (c) =>
+            c.id !== 'KH001' &&
+            !c.name?.toLowerCase().includes('ngọc việt') &&
+            !recentlyDeletedCustomerIds.has(c.id)
         );
       }
     }
@@ -54,9 +73,12 @@ export function getLocalCachedCustomers(): Customer[] {
 export function setLocalCachedCustomers(customers: Customer[]) {
   try {
     const sanitized = customers.filter(
-      (c) => c.id !== 'KH001' && !c.name?.toLowerCase().includes('ngọc việt') && !recentlyDeletedCustomerIds.has(c.id)
+      (c) =>
+        c.id !== 'KH001' &&
+        !c.name?.toLowerCase().includes('ngọc việt') &&
+        !recentlyDeletedCustomerIds.has(c.id)
     );
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(sanitized));
+    setCollectionCache(CUSTOMERS_CACHE_KEY, sanitized);
   } catch (e) {
     console.error('Failed to save to localStorage customers cache', e);
   }
@@ -66,18 +88,24 @@ export async function loadSampleCustomers(): Promise<void> {
   recentlyDeletedCustomerIds.clear();
   persistDeletedCustomerIds();
   setLocalCachedCustomers(INITIAL_CUSTOMERS);
+  if (isNavigatorOffline()) return;
   try {
     const colRef = collection(db, CUSTOMERS_COLLECTION);
     const snap = await getDocs(colRef);
-    const batch = writeBatch(db);
-    snap.forEach((docSnap) => {
-      batch.delete(docSnap.ref);
-    });
-    for (const cust of INITIAL_CUSTOMERS) {
-      const docRef = doc(db, CUSTOMERS_COLLECTION, cust.id);
-      batch.set(docRef, cust);
+    const deletes = snap.docs.map((d) => ({ type: 'delete' as const, ref: d.ref }));
+    const sets = INITIAL_CUSTOMERS.map((cust) => ({
+      type: 'set' as const,
+      ref: doc(db, CUSTOMERS_COLLECTION, cust.id),
+      data: stripUndefined(cust),
+    }));
+    for (const chunk of chunkArray([...deletes, ...sets], 400)) {
+      const batch = writeBatch(db);
+      chunk.forEach((op) => {
+        if (op.type === 'delete') batch.delete(op.ref);
+        else batch.set(op.ref, op.data);
+      });
+      await batch.commit();
     }
-    await batch.commit();
   } catch (error) {
     console.warn('Failed to save sample customers to Firestore', error);
   }
@@ -90,10 +118,20 @@ export function subscribeCustomers(onCustomersUpdated: (customers: Customer[]) =
     unsubscribe = onSnapshot(
       colRef,
       (snapshot) => {
+        const pendingDeleteIds = new Set(
+          getOfflineSyncQueue()
+            .filter((q) => q.collection === CUSTOMERS_COLLECTION && q.operation === 'delete')
+            .map((q) => q.docId)
+        );
         const cached = getLocalCachedCustomers();
         const map = new Map<string, Customer>();
         cached.forEach((c) => {
-          if (!recentlyDeletedCustomerIds.has(c.id) && c.id !== 'KH001' && !c.name?.toLowerCase().includes('ngọc việt')) {
+          if (
+            !recentlyDeletedCustomerIds.has(c.id) &&
+            !pendingDeleteIds.has(c.id) &&
+            c.id !== 'KH001' &&
+            !c.name?.toLowerCase().includes('ngọc việt')
+          ) {
             map.set(c.id, c);
           }
         });
@@ -101,8 +139,8 @@ export function subscribeCustomers(onCustomersUpdated: (customers: Customer[]) =
         if (!snapshot.empty) {
           snapshot.forEach((docSnap) => {
             const c = docSnap.data() as Customer;
-            if (recentlyDeletedCustomerIds.has(c.id)) {
-              deleteDoc(docSnap.ref).catch(() => {});
+            if (recentlyDeletedCustomerIds.has(c.id) || pendingDeleteIds.has(c.id)) {
+              if (!isNavigatorOffline()) deleteDoc(docSnap.ref).catch(() => {});
               return;
             }
             if (c.id !== 'KH001' && !c.name?.toLowerCase().includes('ngọc việt')) {
@@ -136,15 +174,24 @@ export async function saveCustomer(customer: Customer): Promise<Customer[]> {
   persistDeletedCustomerIds();
   const current = getLocalCachedCustomers();
   const idx = current.findIndex((c) => c.id === customer.id);
-  const updated = idx >= 0
-    ? [...current.slice(0, idx), customer, ...current.slice(idx + 1)]
-    : [...current, customer];
+  const updated =
+    idx >= 0
+      ? [...current.slice(0, idx), customer, ...current.slice(idx + 1)]
+      : [...current, customer];
   setLocalCachedCustomers(updated);
 
+  if (isNavigatorOffline()) {
+    enqueueOfflineSync(CUSTOMERS_COLLECTION, customer.id, customer, 'set');
+    return updated;
+  }
+
   const docRef = doc(db, CUSTOMERS_COLLECTION, customer.id);
-  setDoc(docRef, customer, { merge: true }).catch((err) => {
+  try {
+    await setDoc(docRef, stripUndefined(customer), { merge: true });
+  } catch (err) {
+    enqueueOfflineSync(CUSTOMERS_COLLECTION, customer.id, customer, 'set');
     console.warn('Failed to sync customer to Firestore:', err);
-  });
+  }
   return updated;
 }
 
@@ -155,10 +202,16 @@ export async function deleteCustomer(customerId: string): Promise<Customer[]> {
   const remaining = current.filter((c) => c.id !== customerId);
   setLocalCachedCustomers(remaining);
 
+  if (isNavigatorOffline()) {
+    enqueueOfflineSync(CUSTOMERS_COLLECTION, customerId, undefined, 'delete');
+    return remaining;
+  }
+
   try {
     const docRef = doc(db, CUSTOMERS_COLLECTION, customerId);
     await deleteDoc(docRef);
   } catch (err) {
+    enqueueOfflineSync(CUSTOMERS_COLLECTION, customerId, undefined, 'delete');
     console.warn('Failed to delete customer from Firestore:', err);
   }
   return remaining;
@@ -169,19 +222,34 @@ export async function batchReplaceCustomers(newCustomers: Customer[]): Promise<C
   persistDeletedCustomerIds();
   setLocalCachedCustomers(newCustomers);
 
-  // Background Firestore sync - zero latency for UI
-  (async () => {
-    try {
+  if (isNavigatorOffline()) {
+    newCustomers.forEach((c) => enqueueOfflineSync(CUSTOMERS_COLLECTION, c.id, c, 'set'));
+    return newCustomers;
+  }
+
+  try {
+    const colRef = collection(db, CUSTOMERS_COLLECTION);
+    const snap = await getDocs(colRef);
+    const newIds = new Set(newCustomers.map((c) => c.id));
+    const deletes = snap.docs
+      .filter((d) => !newIds.has(d.id))
+      .map((d) => ({ type: 'delete' as const, ref: d.ref }));
+    const sets = newCustomers.map((cust) => ({
+      type: 'set' as const,
+      ref: doc(db, CUSTOMERS_COLLECTION, cust.id),
+      data: stripUndefined(cust),
+    }));
+    for (const chunk of chunkArray([...deletes, ...sets], 400)) {
       const batch = writeBatch(db);
-      for (const cust of newCustomers) {
-        const docRef = doc(db, CUSTOMERS_COLLECTION, cust.id);
-        batch.set(docRef, cust, { merge: true });
-      }
+      chunk.forEach((op) => {
+        if (op.type === 'delete') batch.delete(op.ref);
+        else batch.set(op.ref, op.data);
+      });
       await batch.commit();
-    } catch (err) {
-      console.warn('Batch replace customers to Firestore failed, local cache updated:', err);
     }
-  })();
+  } catch (err) {
+    console.warn('Batch replace customers to Firestore failed, local cache updated:', err);
+  }
 
   return newCustomers;
 }
@@ -192,17 +260,20 @@ export async function resetToOriginalSeedCustomers(): Promise<void> {
   INITIAL_CUSTOMERS.forEach((c) => recentlyDeletedCustomerIds.add(c.id));
   persistDeletedCustomerIds();
   setLocalCachedCustomers([]);
+  if (isNavigatorOffline()) return;
   try {
     const colRef = collection(db, CUSTOMERS_COLLECTION);
     const snap = await getDocs(colRef);
     if (!snap.empty) {
-      const batch = writeBatch(db);
-      snap.forEach((docSnap) => {
-        recentlyDeletedCustomerIds.add(docSnap.id);
-        batch.delete(docSnap.ref);
-      });
+      for (const docsChunk of chunkArray(snap.docs, 400)) {
+        const batch = writeBatch(db);
+        docsChunk.forEach((docSnap) => {
+          recentlyDeletedCustomerIds.add(docSnap.id);
+          batch.delete(docSnap.ref);
+        });
+        await batch.commit();
+      }
       persistDeletedCustomerIds();
-      await batch.commit();
     }
   } catch (err) {
     console.warn('Reset customers in Firestore failed, local cache cleared:', err);

@@ -168,7 +168,7 @@ Khách hàng: ${currentOrder.customerName}
 Sản phẩm: ${currentOrder.productName}
 Số lượng: ${formatNumber(currentOrder.orderQty)} cái
 Đơn giá: ${formatVND(currentOrder.unitPrice)}
-👉 TỔNG GIÁ TRỊ DỰ KIẾN (+VAT 8%): ${formatVND(currentOrder.totalWithVat)}`;
+👉 TỔNG GIÁ TRỊ DỰ KIẾN (+VAT ${((currentOrder.vatRate ?? 0.08) * 100).toFixed(0)}%): ${formatVND(currentOrder.estimatedTotalWithVat ?? currentOrder.totalWithVat)}`;
     }
 
     let success = false;

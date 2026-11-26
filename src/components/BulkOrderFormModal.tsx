@@ -3,38 +3,37 @@ import {
   X,
   Plus,
   Trash2,
-  Package,
   Building2,
-  Calendar,
   Sparkles,
   CheckCircle2,
   AlertCircle,
   FileSpreadsheet,
-  Check,
-  Layers,
-  HelpCircle,
-  Shirt,
   RefreshCw,
+  Image as ImageIcon,
+  Banknote,
+  CreditCard,
+  Layers,
 } from 'lucide-react';
-import { Order, Customer, CustomerProduct } from '../types/order';
+import { Order, OrderLineItem, Customer, CustomerProduct, PaymentMethod } from '../types/order';
 import {
   calculateDeadlineExcludingSundays,
   formatVND,
   formatNumber,
   formatWithCommas,
-  parseNumberWithCommas,
   recalculateOrder,
 } from '../utils/orderCalculations';
 import {
   getCustomerProducts,
-  getAllFactoryProducts,
   extractCustomersFromOrders,
   getSheetDistinctMetadata,
 } from '../utils/customerProductUtils';
+import { InitialOrderPaymentPayload } from './OrderFormModal';
 
 interface BulkOrderRow {
   id: string;
+  productCode?: string;
   productName: string;
+  productImage?: string;
   category: string;
   material: string;
   color: string;
@@ -49,11 +48,24 @@ interface BulkOrderRow {
 interface BulkOrderFormModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSaveBatch: (orders: Order[]) => Promise<void>;
+  onSaveBatch: (
+    orders: Order[],
+    paymentEntries?: Array<{ orderId: string } & InitialOrderPaymentPayload>
+  ) => Promise<void>;
   customers: Customer[];
   existingOrders: Order[];
   initialCustomerName?: string;
   onSyncFromSheet?: (silent?: boolean) => Promise<Order[] | null>;
+}
+
+function getLocalDatetimeNow(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${d}T${hh}:${mm}`;
 }
 
 export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
@@ -65,42 +77,46 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
   initialCustomerName,
   onSyncFromSheet,
 }) => {
-  // Effective customer list merged with Google Sheet orders
   const effectiveCustomers = useMemo(() => {
     return extractCustomersFromOrders(existingOrders, customers);
   }, [existingOrders, customers]);
 
-  const allSheetProducts = useMemo(() => {
-    return getAllFactoryProducts(existingOrders);
-  }, [existingOrders]);
+  const [onlyWholesaleCustomers, setOnlyWholesaleCustomers] = useState(true);
+
+  const visibleCustomers = useMemo(() => {
+    if (!onlyWholesaleCustomers) return effectiveCustomers;
+    const wholesale = effectiveCustomers.filter((c) => c.customerType !== 'Khách Lẻ');
+    return wholesale.length > 0 ? wholesale : effectiveCustomers;
+  }, [effectiveCustomers, onlyWholesaleCustomers]);
 
   const sheetMeta = useMemo(() => {
     return getSheetDistinctMetadata(existingOrders);
   }, [existingOrders]);
 
-  // Shared Order Settings across all rows
-  const [selectedCustomerCode, setSelectedCustomerCode] = useState<string>(() => effectiveCustomers[0]?.id || '');
-  const [selectedCustomerName, setSelectedCustomerName] = useState<string>(() => effectiveCustomers[0]?.name || '');
-  const [orderDate, setOrderDate] = useState<string>(
-    () => new Date().toISOString().slice(0, 10)
-  );
-  const [startDate, setStartDate] = useState<string>(
-    () => new Date().toISOString().slice(0, 10)
-  );
+  const [selectedCustomerCode, setSelectedCustomerCode] = useState<string>('');
+  const [selectedCustomerName, setSelectedCustomerName] = useState<string>('');
+  const [orderDate, setOrderDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [startDate, setStartDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
   const [durationDays, setDurationDays] = useState<number>(14);
+  const [vatRate, setVatRate] = useState<number>(0.08);
   const [vatBatch, setVatBatch] = useState<string>('Đợt 1');
+  const [dueDate, setDueDate] = useState<string>('');
   const [isConfirmed, setIsConfirmed] = useState<boolean>(true);
-  const [depositPercent, setDepositPercent] = useState<number>(50); // 50% deposit default
-  const [customTotalDepositText, setCustomTotalDepositText] = useState<string>('');
-  const [useCustomDeposit, setUseCustomDeposit] = useState<boolean>(false);
+
+  // Explicit payment mode — NEVER defaults to silent 50% deposit!
+  const [paymentMode, setPaymentMode] = useState<'unpaid' | 'partial' | 'full'>('unpaid');
+  const [depositPercent, setDepositPercent] = useState<number>(30);
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Chuyển khoản');
+  const [paidAt, setPaidAt] = useState<string>(getLocalDatetimeNow());
+  const [paymentNote, setPaymentNote] = useState<string>('');
   const [isPullingSheet, setIsPullingSheet] = useState<boolean>(false);
 
-  // Rows state
+  const [combineIntoSingleOrder, setCombineIntoSingleOrder] = useState<boolean>(true);
+  const [singleOrderId, setSingleOrderId] = useState<string>('');
   const [rows, setRows] = useState<BulkOrderRow[]>([]);
   const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  // Compute next available numeric ID starting point
   const startingNextIdNum = useMemo(() => {
     let maxNum = 0;
     existingOrders.forEach((o) => {
@@ -110,31 +126,28 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
     return maxNum + 1;
   }, [existingOrders]);
 
-  // Find currently selected customer
   const currentCustomer = useMemo(() => {
     return (
-      effectiveCustomers.find(
+      visibleCustomers.find(
         (c) =>
           c.id === selectedCustomerCode ||
           c.name.trim().toLowerCase() === selectedCustomerName.trim().toLowerCase()
-      ) || effectiveCustomers[0]
+      ) || visibleCustomers[0]
     );
-  }, [effectiveCustomers, selectedCustomerCode, selectedCustomerName]);
+  }, [visibleCustomers, selectedCustomerCode, selectedCustomerName]);
 
-  // Saved template products for current customer (fallback to all sheet products if empty)
+  // Strict per-customer products ONLY
   const customerTemplateProducts = useMemo(() => {
-    const custProds = getCustomerProducts(currentCustomer, existingOrders);
-    return custProds.length > 0 ? custProds : allSheetProducts;
-  }, [currentCustomer, existingOrders, allSheetProducts]);
+    return getCustomerProducts(currentCustomer, existingOrders);
+  }, [currentCustomer, existingOrders]);
 
-  // Initialize or reset form when modal opens
   useEffect(() => {
     if (!isOpen) return;
 
     const defaultCust =
-      effectiveCustomers.find((c) => c.name === initialCustomerName) || effectiveCustomers[0];
-    const custCode = defaultCust?.id || effectiveCustomers[0]?.id || '';
-    const custName = defaultCust?.name || effectiveCustomers[0]?.name || '';
+      visibleCustomers.find((c) => c.name === initialCustomerName) || visibleCustomers[0];
+    const custCode = defaultCust?.id || '';
+    const custName = defaultCust?.name || '';
 
     setSelectedCustomerCode(custCode);
     setSelectedCustomerName(custName);
@@ -143,109 +156,125 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
     setOrderDate(today);
     setStartDate(today);
     setDurationDays(14);
+    setVatRate(0.08);
     setIsConfirmed(true);
+    setPaymentMode('unpaid');
+    setDepositPercent(30);
+    setPaidAt(getLocalDatetimeNow());
+    setPaymentNote('');
+    setCombineIntoSingleOrder(true);
+    setSingleOrderId(`DN${startingNextIdNum}`);
 
-    // Initialize 2 default rows from Google Sheet products
-    const custTemplates = getCustomerProducts(defaultCust, existingOrders);
-    const templates = custTemplates.length > 0 ? custTemplates : allSheetProducts;
-    const row1: BulkOrderRow = {
-      id: `DN${startingNextIdNum}`,
-      productName: templates[0]?.name || 'Áo sơ mi KATE',
-      category: templates[0]?.category || 'Áo',
-      material: templates[0]?.material || 'KATE',
-      color: templates[0]?.defaultColor || 'Đen',
-      size: templates[0]?.defaultSize || '1,2',
-      orderQty: 100,
-      unitPrice: templates[0]?.unitPrice || 160000,
-      unitPriceText: formatWithCommas(templates[0]?.unitPrice || 160000),
-    };
+    const due = new Date(today);
+    due.setDate(due.getDate() + (defaultCust?.paymentTermDays || 15));
+    setDueDate(due.toISOString().slice(0, 10));
 
-    const row2: BulkOrderRow = {
-      id: `DN${startingNextIdNum + 1}`,
-      productName: templates[1]?.name || 'Quần tây JEAN',
-      category: templates[1]?.category || 'Quần',
-      material: templates[1]?.material || 'JEAN',
-      color: templates[1]?.defaultColor || 'Xanh đên',
-      size: templates[1]?.defaultSize || '2,3',
-      orderQty: 80,
-      unitPrice: templates[1]?.unitPrice || 190000,
-      unitPriceText: formatWithCommas(templates[1]?.unitPrice || 190000),
-    };
-
-    setRows([row1, row2]);
+    const templates = getCustomerProducts(defaultCust, existingOrders);
+    if (templates.length > 0) {
+      setRows(
+        templates.slice(0, 2).map((t, idx) => ({
+          id: `DN${startingNextIdNum + idx}`,
+          productCode: t.productCode,
+          productName: t.name,
+          productImage: t.imageUrl || t.images?.[0],
+          category: t.category,
+          material: t.material,
+          color: t.defaultColor || 'Đen',
+          size: t.defaultSize || 'S, M, L',
+          orderQty: 100,
+          unitPrice: t.wholesalePrice || t.unitPrice,
+          unitPriceText: formatWithCommas(t.wholesalePrice || t.unitPrice),
+        }))
+      );
+    } else {
+      setRows([
+        {
+          id: `DN${startingNextIdNum}`,
+          productName: '',
+          category: 'Áo',
+          material: 'KATE',
+          color: 'Đen',
+          size: 'S, M, L',
+          orderQty: 100,
+          unitPrice: 160000,
+          unitPriceText: '160,000',
+        },
+      ]);
+    }
     setFormError(null);
   }, [isOpen]);
 
-  // Handle changing customer
   const handleSelectCustomer = (customer: Customer) => {
     setSelectedCustomerCode(customer.id);
     setSelectedCustomerName(customer.name);
 
+    const due = new Date(orderDate || new Date().toISOString().slice(0, 10));
+    due.setDate(due.getDate() + (customer.paymentTermDays || 15));
+    setDueDate(due.toISOString().slice(0, 10));
+
     const templates = getCustomerProducts(customer, existingOrders);
     if (templates.length > 0) {
-      // Re-populate initial rows using customer's saved products
-      const newRows: BulkOrderRow[] = templates.slice(0, 3).map((p, idx) => ({
-        id: `DN${startingNextIdNum + idx}`,
-        productName: p.name,
-        category: p.category,
-        material: p.material,
-        color: p.defaultColor || 'Đen',
-        size: p.defaultSize || '1,2',
-        orderQty: 100,
-        unitPrice: p.unitPrice,
-        unitPriceText: formatWithCommas(p.unitPrice),
-      }));
-      setRows(newRows);
+      setRows(
+        templates.slice(0, 3).map((p, idx) => ({
+          id: `DN${startingNextIdNum + idx}`,
+          productCode: p.productCode,
+          productName: p.name,
+          productImage: p.imageUrl || p.images?.[0],
+          category: p.category,
+          material: p.material,
+          color: p.defaultColor || 'Đen',
+          size: p.defaultSize || 'S, M, L',
+          orderQty: 100,
+          unitPrice: p.wholesalePrice || p.unitPrice,
+          unitPriceText: formatWithCommas(p.wholesalePrice || p.unitPrice),
+        }))
+      );
     }
   };
 
-  // Add empty row
   const handleAddRow = () => {
     const nextNum = startingNextIdNum + rows.length;
-    const newRow: BulkOrderRow = {
-      id: `DN${nextNum}`,
-      productName: '',
-      category: 'Áo',
-      material: 'KATE',
-      color: 'Đen',
-      size: '1,2',
-      orderQty: 100,
-      unitPrice: 150000,
-      unitPriceText: '150,000',
-    };
-    setRows([...rows, newRow]);
+    setRows([
+      ...rows,
+      {
+        id: `DN${nextNum}`,
+        productName: '',
+        category: 'Áo',
+        material: 'KATE',
+        color: 'Đen',
+        size: 'S, M, L',
+        orderQty: 100,
+        unitPrice: 150000,
+        unitPriceText: '150,000',
+      },
+    ]);
   };
 
-  // Quick fill all saved template products for this customer
   const handleLoadAllTemplates = () => {
     if (customerTemplateProducts.length === 0) return;
-    const batchRows: BulkOrderRow[] = customerTemplateProducts.map((p, idx) => ({
-      id: `DN${startingNextIdNum + idx}`,
-      productName: p.name,
-      category: p.category,
-      material: p.material,
-      color: p.defaultColor || 'Đen',
-      size: p.defaultSize || '1,2',
-      orderQty: 100,
-      unitPrice: p.unitPrice,
-      unitPriceText: formatWithCommas(p.unitPrice),
-    }));
-    setRows(batchRows);
+    setRows(
+      customerTemplateProducts.map((p, idx) => ({
+        id: `DN${startingNextIdNum + idx}`,
+        productCode: p.productCode,
+        productName: p.name,
+        productImage: p.imageUrl || p.images?.[0],
+        category: p.category,
+        material: p.material,
+        color: p.defaultColor || 'Đen',
+        size: p.defaultSize || 'S, M, L',
+        orderQty: 100,
+        unitPrice: p.wholesalePrice || p.unitPrice,
+        unitPriceText: formatWithCommas(p.wholesalePrice || p.unitPrice),
+      }))
+    );
   };
 
-  // Delete a row
   const handleDeleteRow = (index: number) => {
     if (rows.length <= 1) return;
     const updated = rows.filter((_, i) => i !== index);
-    // Re-index order IDs sequentially
-    const reindexed = updated.map((r, i) => ({
-      ...r,
-      id: `DN${startingNextIdNum + i}`,
-    }));
-    setRows(reindexed);
+    setRows(updated.map((r, i) => ({ ...r, id: `DN${startingNextIdNum + i}` })));
   };
 
-  // Update specific row field
   const handleUpdateRow = (index: number, updates: Partial<BulkOrderRow>) => {
     setRows((prev) => {
       const copy = [...prev];
@@ -254,41 +283,36 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
     });
   };
 
-  // Apply template product to a specific row
   const handleApplyTemplateToRow = (index: number, prod: CustomerProduct) => {
+    const price = prod.wholesalePrice || prod.unitPrice;
     handleUpdateRow(index, {
+      productCode: prod.productCode,
       productName: prod.name,
+      productImage: prod.imageUrl || prod.images?.[0],
       category: prod.category,
       material: prod.material,
-      unitPrice: prod.unitPrice,
-      unitPriceText: formatWithCommas(prod.unitPrice),
+      unitPrice: price,
+      unitPriceText: formatWithCommas(price),
       color: prod.defaultColor || 'Đen',
-      size: prod.defaultSize || '1,2',
+      size: prod.defaultSize || 'S, M, L',
     });
   };
 
-  // Calculations for entire batch
   const batchSummary = useMemo(() => {
     let totalQty = 0;
     let subtotal = 0;
-
     rows.forEach((r) => {
-      const q = Number(r.orderQty) || 0;
-      const p = Number(r.unitPrice) || 0;
-      totalQty += q;
-      subtotal += q * p;
+      totalQty += Number(r.orderQty) || 0;
+      subtotal += (Number(r.orderQty) || 0) * (Number(r.unitPrice) || 0);
     });
-
-    const vatAmount = Math.round(subtotal * 0.08);
+    const vatAmount = Math.round(subtotal * vatRate);
     const grandTotalWithVat = subtotal + vatAmount;
-
-    let depositAmount = 0;
-    if (useCustomDeposit && customTotalDepositText) {
-      depositAmount = parseNumberWithCommas(customTotalDepositText);
-    } else {
-      depositAmount = Math.round(subtotal * (depositPercent / 100));
-    }
-
+    const depositAmount =
+      paymentMode === 'unpaid'
+        ? 0
+        : paymentMode === 'full'
+        ? grandTotalWithVat
+        : Math.round(grandTotalWithVat * (depositPercent / 100));
     const remainingDebt = Math.max(0, grandTotalWithVat - depositAmount);
 
     return {
@@ -299,77 +323,188 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
       depositAmount,
       remainingDebt,
     };
-  }, [rows, depositPercent, useCustomDeposit, customTotalDepositText]);
+  }, [rows, vatRate, paymentMode, depositPercent]);
 
   if (!isOpen) return null;
 
-  // Handle Save All Orders
   const handleSubmitBatch = async (e: React.FormEvent) => {
     e.preventDefault();
     setFormError(null);
 
-    // Validate rows
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       if (!r.productName.trim()) {
-        setFormError(`Dòng thứ ${i + 1} chưa nhập tên sản phẩm!`);
+        setFormError(`Dòng ${i + 1} chưa nhập tên sản phẩm!`);
         return;
       }
       if (!r.orderQty || r.orderQty <= 0) {
-        setFormError(`Dòng thứ ${i + 1} (${r.productName}) có số lượng phải lớn hơn 0!`);
+        setFormError(`Dòng ${i + 1} (${r.productName}) số lượng phải > 0!`);
         return;
       }
       if (!r.unitPrice || r.unitPrice <= 0) {
-        setFormError(`Dòng thứ ${i + 1} (${r.productName}) chưa nhập đơn giá hợp lệ!`);
+        setFormError(`Dòng ${i + 1} (${r.productName}) đơn giá phải > 0!`);
         return;
       }
     }
 
     setIsSaving(true);
-
     try {
       const deadline = calculateDeadlineExcludingSundays(startDate, durationDays);
       const parsedDate = new Date(orderDate);
-      const year = isNaN(parsedDate.getFullYear()) ? 2026 : parsedDate.getFullYear();
-      const month = isNaN(parsedDate.getMonth()) ? 10 : parsedDate.getMonth() + 1;
+      const year = isNaN(parsedDate.getFullYear()) ? new Date().getFullYear() : parsedDate.getFullYear();
+      const month = isNaN(parsedDate.getMonth()) ? new Date().getMonth() + 1 : parsedDate.getMonth() + 1;
+      const isoPaidAt = paidAt ? new Date(paidAt).toISOString() : new Date().toISOString();
+      const cType = currentCustomer?.customerType === 'Khách Lẻ' ? 'Khách Lẻ' : 'Khách Sỉ';
 
-      // Allocate deposit per row proportionally
-      const totalSubtotal = batchSummary.subtotal || 1;
+      const paymentEntries: Array<{ orderId: string } & InitialOrderPaymentPayload> = [];
 
-      const createdOrders: Order[] = rows.map((r, idx) => {
+      if (combineIntoSingleOrder) {
+        const ordId = (singleOrderId || rows[0]?.id || `DN${startingNextIdNum}`).trim();
+        const lineItems: OrderLineItem[] = rows.map((r, idx) => ({
+          id: `${ordId}-${idx + 1}`,
+          productCode: r.productCode,
+          productName: r.productName.trim(),
+          productImage: r.productImage,
+          category: r.category,
+          material: r.material || 'KATE',
+          color: r.color || 'Đen',
+          size: r.size || 'S, M, L',
+          orderQty: r.orderQty,
+          producedQty: 0,
+          deliveredQty: 0,
+          unitPrice: r.unitPrice,
+          notes: r.notes,
+        }));
+
+        const totalPaid = batchSummary.depositAmount;
+        if (totalPaid > 0) {
+          paymentEntries.push({
+            orderId: ordId,
+            amount: totalPaid,
+            method: paymentMethod,
+            paidAt: isoPaidAt,
+            note:
+              paymentNote.trim() ||
+              (paymentMode === 'full'
+                ? 'Thanh toán đủ khi tạo đơn nhiều mặt hàng'
+                : `Đặt cọc ${depositPercent}% khi tạo đơn nhiều mặt hàng`),
+          });
+        }
+
+        const summaryProductName =
+          rows.length === 1
+            ? rows[0].productName.trim()
+            : `${rows.length} mặt hàng: ${rows
+                .map((r) => `${r.orderQty} ${r.productName.trim()}`)
+                .join(' + ')}`;
+
+        const distinctMats = Array.from(new Set(rows.map((r) => r.material || 'KATE'))).join(', ');
+        const distinctCats = Array.from(new Set(rows.map((r) => r.category || 'Áo'))).join(', ');
+        const distinctColors = Array.from(new Set(rows.map((r) => r.color || 'Nhiều màu'))).join(', ');
+        const distinctSizes = Array.from(new Set(rows.map((r) => r.size || 'S-XL'))).join(', ');
+
+        const singleMultiItemOrder = recalculateOrder({
+          id: ordId,
+          customerCode: selectedCustomerCode,
+          customerName: selectedCustomerName,
+          customerType: cType,
+          orderDate,
+          startDate,
+          durationDays,
+          deadline,
+          dueDate: dueDate || undefined,
+          isConfirmed,
+          productCode: rows[0]?.productCode,
+          productName: summaryProductName,
+          productImage: rows[0]?.productImage,
+          items: lineItems,
+          vatBatch,
+          material: distinctMats,
+          category: distinctCats,
+          color: distinctColors,
+          size: distinctSizes,
+          orderQty: batchSummary.totalQty,
+          producedQty: 0,
+          deliveredQty: 0,
+          unitPrice:
+            batchSummary.totalQty > 0
+              ? Math.round(batchSummary.subtotal / batchSummary.totalQty)
+              : 0,
+          vatRate,
+          deposit: 0,
+          paidAmount: 0,
+          paymentMethod: undefined,
+          lastPaidAt: undefined,
+          notes: rows
+            .map((r) => `${r.productName.trim()}: ${r.orderQty}c × ${formatVND(r.unitPrice)}`)
+            .join(' | '),
+          inputStatus: 'Đang SX',
+          autoStatus: 'Đang SX',
+          productionStage: totalPaid === 0 ? 'Chưa cọc' : 'Chưa may',
+          year,
+          month,
+          vatInvoiceStatus: 'Chờ xuất gộp',
+        }) as Order;
+
+        await onSaveBatch([singleMultiItemOrder], paymentEntries);
+        setIsSaving(false);
+        onClose();
+        return;
+      }
+
+      const createdOrders: Order[] = rows.map((r) => {
         const lineEstimated = r.orderQty * r.unitPrice;
-        const lineRatio = lineEstimated / totalSubtotal;
-        const lineDeposit = Math.round(batchSummary.depositAmount * lineRatio);
+        const lineVat = Math.round(lineEstimated * vatRate);
+        const lineTotalWithVat = lineEstimated + lineVat;
+
+        let linePaid = 0;
+        if (paymentMode === 'full') linePaid = lineTotalWithVat;
+        else if (paymentMode === 'partial') linePaid = Math.round(lineTotalWithVat * (depositPercent / 100));
+
+        if (linePaid > 0) {
+          paymentEntries.push({
+            orderId: r.id.trim(),
+            amount: linePaid,
+            method: paymentMethod,
+            paidAt: isoPaidAt,
+            note:
+              paymentNote.trim() ||
+              (paymentMode === 'full' ? 'Thanh toán đủ khi tạo lô đơn' : `Đặt cọc ${depositPercent}% khi tạo lô đơn`),
+          });
+        }
 
         const draft: Partial<Order> = {
           id: r.id.trim(),
           customerCode: selectedCustomerCode,
           customerName: selectedCustomerName,
+          customerType: cType,
           orderDate,
           startDate,
           durationDays,
           deadline,
+          dueDate: dueDate || undefined,
           isConfirmed,
+          productCode: r.productCode,
           productName: r.productName.trim(),
+          productImage: r.productImage,
           vatBatch,
           material: r.material || 'KATE',
           category: r.category,
           color: r.color || 'Đen',
-          size: r.size || '1,2',
+          size: r.size || 'S, M, L',
           orderQty: r.orderQty,
           deliveredQty: 0,
           unitPrice: r.unitPrice,
           newPrice: r.newPrice || '',
-          estimatedTotal: lineEstimated,
-          actualTotal: 0,
-          vatRate: 0.08,
-          vatAmount: Math.round(lineEstimated * 0.08),
-          totalWithVat: Math.round(lineEstimated * 1.08),
-          deposit: lineDeposit,
-          remainingDebt: Math.max(0, Math.round(lineEstimated * 1.08) - lineDeposit),
+          vatRate,
+          deposit: 0,
+          paidAmount: 0,
+          paymentMethod: undefined,
+          lastPaidAt: undefined,
           notes: r.notes || '',
           inputStatus: 'Đang SX',
           autoStatus: 'Đang SX',
+          productionStage: linePaid === 0 ? 'Chưa cọc' : 'Chưa may',
           year,
           month,
           vatInvoiceStatus: 'Chờ xuất gộp',
@@ -378,37 +513,34 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
         return recalculateOrder(draft) as Order;
       });
 
-      await onSaveBatch(createdOrders);
+      await onSaveBatch(createdOrders, paymentEntries);
       setIsSaving(false);
       onClose();
     } catch (err) {
       console.error(err);
       setIsSaving(false);
-      setFormError('Không thể lưu danh sách đơn hàng. Vui lòng thử lại.');
+      setFormError('Không thể lưu danh sách đơn hàng.');
     }
   };
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/90 w-full max-w-6xl overflow-hidden my-2 sm:my-4 max-h-[96vh] flex flex-col animate-in fade-in zoom-in-95 duration-150">
-        
-        {/* MODAL HEADER */}
-        <div className="px-5 py-4 border-b border-slate-200 bg-gradient-to-r from-slate-900 via-blue-950 to-indigo-900 text-white flex items-center justify-between shrink-0 shadow-xs">
+      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-6xl overflow-hidden my-2 sm:my-4 max-h-[96vh] flex flex-col">
+        {/* HEADER */}
+        <div className="px-5 py-4 border-b border-slate-200 bg-gradient-to-r from-slate-900 via-blue-950 to-indigo-900 text-white flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-blue-600/30 backdrop-blur-md border border-blue-400/30 flex items-center justify-center text-blue-200 shadow-inner">
-              <FileSpreadsheet className="w-5 h-5 text-blue-300" />
+            <div className="w-10 h-10 rounded-xl bg-blue-600/30 border border-blue-400/30 flex items-center justify-center text-blue-200">
+              <FileSpreadsheet className="w-5 h-5" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h3 className="text-base font-bold text-white tracking-tight">
-                  Nhập Bảng Đơn Hàng Hàng Loạt Cho Khách Sỉ
-                </h3>
-                <span className="bg-emerald-500 text-white font-mono text-[10px] font-bold px-2 py-0.5 rounded-full uppercase tracking-wider">
-                  Gộp {rows.length} mẫu hàng
+                <h3 className="text-base font-bold text-white">Nhập Nhiều Mẫu Hàng Theo Lô (Khách Sỉ)</h3>
+                <span className="bg-emerald-500 text-white font-mono text-[10px] font-bold px-2 py-0.5 rounded-md">
+                  {rows.length} mẫu
                 </span>
               </div>
               <p className="text-xs text-blue-200/80 mt-0.5">
-                Thêm 1 lúc nhiều mẫu sản phẩm cho cùng một khách sỉ trong 1 màn hình duy nhất
+                Danh mục mẫu tách riêng theo khách • Tự động ghi nhận công nợ chính xác nếu chưa thu tiền
               </p>
             </div>
           </div>
@@ -422,281 +554,215 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
                   setIsPullingSheet(false);
                 }}
                 disabled={isPullingSheet}
-                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600/90 hover:bg-emerald-500 text-white rounded-xl text-[11px] font-bold transition-all cursor-pointer disabled:opacity-50"
+                className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[11px] font-bold cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isPullingSheet ? 'animate-spin' : ''}`} />
-                <span>{isPullingSheet ? 'Đang lấy từ Sheet...' : 'Lấy dữ liệu từ GG Sheet'}</span>
+                <span>{isPullingSheet ? 'Đang lấy...' : 'Đồng bộ GG Sheet'}</span>
               </button>
             )}
-            <button
-              type="button"
-              onClick={onClose}
-              className="p-2 rounded-xl text-white/70 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-            >
+            <button type="button" onClick={onClose} className="p-2 rounded-xl text-white/70 hover:text-white hover:bg-white/10 cursor-pointer">
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* MODAL BODY FORM */}
         <form onSubmit={handleSubmitBatch} className="p-4 sm:p-5 space-y-4 text-xs overflow-y-auto flex-1 bg-slate-50/50">
-          
-          {/* ======================================================== */}
-          {/* TOP SECTION: CUSTOMER & COMMON ORDER SETTINGS            */}
-          {/* ======================================================== */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs p-4 space-y-3">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
-              <h4 className="font-bold text-slate-800 uppercase tracking-wide text-xs flex items-center gap-2">
+          {/* SECTION 1: CUSTOMER & BATCH CONFIG */}
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+              <h4 className="font-bold text-slate-800 uppercase text-xs flex items-center gap-2">
                 <Building2 className="w-4 h-4 text-blue-600" />
-                1. Thông Tin Khách Hàng Sỉ & Tiến Độ Sản Xuất
+                1. Thông Tin Khách Hàng & Tiến Độ
               </h4>
-              <span className="text-[11px] text-slate-500 font-medium">
-                (Đồng bộ {effectiveCustomers.length} khách hàng & {allSheetProducts.length} sản phẩm từ GG Sheet)
-              </span>
+              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={onlyWholesaleCustomers}
+                  onChange={(e) => setOnlyWholesaleCustomers(e.target.checked)}
+                  className="rounded text-blue-600"
+                />
+                Chỉ lọc Khách Sỉ
+              </label>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-5 gap-3">
-              {/* Select Wholesale Customer */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-3">
               <div className="md:col-span-2">
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">
-                  Khách hàng sỉ *
-                </label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Khách hàng *</label>
                 <select
                   value={selectedCustomerCode}
                   onChange={(e) => {
-                    const cust = effectiveCustomers.find((c) => c.id === e.target.value);
+                    const cust = visibleCustomers.find((c) => c.id === e.target.value);
                     if (cust) handleSelectCustomer(cust);
                   }}
-                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900"
                 >
-                  {effectiveCustomers.map((c) => (
+                  {visibleCustomers.map((c) => (
                     <option key={c.id} value={c.id}>
-                      {c.id} — {c.name} ({getCustomerProducts(c, existingOrders).length} mẫu sản phẩm)
+                      {c.id} — {c.name} ({getCustomerProducts(c, existingOrders).length} mẫu)
                     </option>
                   ))}
                 </select>
               </div>
-
-              {/* Order Date */}
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1">Ngày bắt đầu</label>
-                <input
-                  type="date"
-                  value={startDate}
-                  onChange={(e) => setStartDate(e.target.value)}
-                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-semibold text-slate-900"
-                />
+                <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold" />
               </div>
-
-              {/* Duration Days */}
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Số ngày HT (trừ CN)</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={90}
-                  value={durationDays}
-                  onChange={(e) => setDurationDays(Number(e.target.value) || 14)}
-                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-900"
-                />
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Số ngày HT</label>
+                <input type="number" min={1} max={90} value={durationDays} onChange={(e) => setDurationDays(Number(e.target.value) || 14)} className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold" />
               </div>
-
-              {/* VAT Batch */}
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1">Đợt xuất VAT</label>
-                <input
-                  type="text"
-                  value={vatBatch}
-                  onChange={(e) => setVatBatch(e.target.value)}
-                  placeholder="VD: Đợt 1"
-                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900"
-                />
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Thuế VAT</label>
+                <select value={String(vatRate)} onChange={(e) => setVatRate(parseFloat(e.target.value))} className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold">
+                  <option value="0">0%</option>
+                  <option value="0.08">8%</option>
+                  <option value="0.1">10%</option>
+                  <option value="0.13">13%</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Đợt VAT</label>
+                <input type="text" value={vatBatch} onChange={(e) => setVatBatch(e.target.value)} className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold" />
               </div>
             </div>
 
-            {/* Confirmation Checkbox & Quick template load button */}
             <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-              <label className="flex items-center gap-2 cursor-pointer bg-blue-50/80 px-3 py-1.5 rounded-xl border border-blue-200">
-                <input
-                  type="checkbox"
-                  checked={isConfirmed}
-                  onChange={(e) => setIsConfirmed(e.target.checked)}
-                  className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
-                />
-                <span className="text-xs font-bold text-slate-800">
-                  Chốt đơn sản xuất ngay (✓) — Khách đã chốt mẫu & may
-                </span>
-              </label>
+              <div className="flex items-center gap-3">
+                <label className="flex items-center gap-2 cursor-pointer bg-blue-50/80 px-3 py-1.5 rounded-xl border border-blue-200">
+                  <input type="checkbox" checked={isConfirmed} onChange={(e) => setIsConfirmed(e.target.checked)} className="w-4 h-4 rounded text-blue-600" />
+                  <span className="text-xs font-bold text-slate-800">Chốt mẫu sản xuất ngay (✓)</span>
+                </label>
+                <div className="flex items-center gap-1.5 text-[11px]">
+                  <span className="text-slate-500 font-semibold">Hạn thanh toán:</span>
+                  <input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} className="px-2 py-1 border border-slate-300 rounded-lg text-xs font-mono" />
+                </div>
+              </div>
 
               {customerTemplateProducts.length > 0 && (
                 <button
                   type="button"
                   onClick={handleLoadAllTemplates}
-                  className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-xl font-bold text-[11px] flex items-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
+                  className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-xl font-bold text-[11px] flex items-center gap-1.5 cursor-pointer"
                 >
                   <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                  <span>⚡ Nhập tự động tất cả {customerTemplateProducts.length} mẫu từ GG Sheet</span>
+                  <span>Điền tất cả {customerTemplateProducts.length} mẫu riêng của khách</span>
                 </button>
               )}
             </div>
           </div>
 
-          {/* ======================================================== */}
-          {/* MIDDLE SECTION: MULTI-ROW ORDER ENTRY GRID               */}
-          {/* ======================================================== */}
-          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
+          {/* SECTION 2: MULTI-ROW TABLE */}
+          <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
             <div className="p-3 bg-slate-100 border-b border-slate-200 flex items-center justify-between flex-wrap gap-2">
-              <div className="flex items-center gap-2">
-                <h4 className="font-bold text-slate-800 uppercase tracking-wide text-xs">
-                  2. Bảng Danh Sách Mẫu Hàng Đặt May ({rows.length} mã đơn)
+              <div className="flex items-center gap-3 flex-wrap">
+                <h4 className="font-bold text-slate-800 uppercase text-xs flex items-center gap-1.5">
+                  <Layers className="w-4 h-4 text-blue-600" />
+                  <span>2. Danh Sách Mặt Hàng ({rows.length} dòng)</span>
                 </h4>
-                <span className="text-[10px] text-slate-500 font-medium">
-                  (Điền tên mẫu, số lượng và đơn giá cho từng mẫu bên dưới)
-                </span>
+                <div className="flex items-center bg-white rounded-lg p-0.5 border border-slate-300 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setCombineIntoSingleOrder(true)}
+                    className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
+                      combineIntoSingleOrder
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    1 Đơn Nhiều Mặt Hàng (#{singleOrderId || rows[0]?.id})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCombineIntoSingleOrder(false)}
+                    className={`px-2.5 py-1 rounded-md font-bold cursor-pointer transition-colors ${
+                      !combineIntoSingleOrder
+                        ? 'bg-blue-600 text-white'
+                        : 'text-slate-600 hover:bg-slate-100'
+                    }`}
+                  >
+                    Tách {rows.length} Đơn Riêng
+                  </button>
+                </div>
               </div>
-
-              <button
-                type="button"
-                onClick={handleAddRow}
-                className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center gap-1 shadow-2xs transition-all cursor-pointer"
-              >
+              <button type="button" onClick={handleAddRow} className="px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white font-bold rounded-xl text-xs flex items-center gap-1 cursor-pointer">
                 <Plus className="w-4 h-4" />
-                <span>+ Thêm Dòng Mẫu Hàng</span>
+                <span>Thêm Dòng Mẫu</span>
               </button>
             </div>
 
-            {/* Rows Table */}
-            <div className="overflow-x-auto max-h-[380px]">
+            <div className="overflow-x-auto max-h-[340px]">
               <table className="w-full text-left text-xs border-collapse">
                 <thead className="bg-slate-50 text-slate-700 font-bold text-[11px] uppercase border-b border-slate-200 sticky top-0 z-10">
                   <tr>
-                    <th className="py-2.5 px-2 text-center w-12">STT</th>
+                    <th className="py-2.5 px-2 text-center w-10">STT</th>
                     <th className="py-2.5 px-2 text-center w-20">Mã Đơn</th>
-                    <th className="py-2.5 px-3 min-w-[200px]">Tên Sản Phẩm / Mẫu May *</th>
-                    <th className="py-2.5 px-2 text-center w-20">Loại</th>
-                    <th className="py-2.5 px-2 w-28">Chất Liệu</th>
-                    <th className="py-2.5 px-2 text-center w-24">Màu / Size</th>
-                    <th className="py-2.5 px-2 text-right w-24">SL Đặt *</th>
-                    <th className="py-2.5 px-2 text-right w-32">Đơn Giá (VNĐ) *</th>
-                    <th className="py-2.5 px-3 text-right w-36">Thành Tiền</th>
+                    <th className="py-2.5 px-3 min-w-[220px]">Tên Sản Phẩm / Mẫu Riêng *</th>
+                    <th className="py-2.5 px-2 w-20">Loại</th>
+                    <th className="py-2.5 px-2 w-24">Vải</th>
+                    <th className="py-2.5 px-2 w-28">Màu / Size</th>
+                    <th className="py-2.5 px-2 text-right w-28">SL *</th>
+                    <th className="py-2.5 px-2 text-right w-40">Đơn Giá *</th>
+                    <th className="py-2.5 px-3 text-right w-32">Thành Tiền</th>
                     <th className="py-2.5 px-2 text-center w-10">Xóa</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200">
                   {rows.map((row, idx) => {
                     const lineEst = (Number(row.orderQty) || 0) * (Number(row.unitPrice) || 0);
-
                     return (
-                      <tr key={idx} className="hover:bg-slate-50/80 transition-colors">
-                        {/* STT */}
-                        <td className="py-2 px-2 text-center font-mono text-slate-400 font-semibold">
-                          {idx + 1}
-                        </td>
-
-                        {/* ID */}
-                        <td className="py-2 px-2 text-center font-mono font-bold text-blue-700 bg-blue-50/50">
-                          {row.id}
-                        </td>
-
-                        {/* Product Name & Quick Template Pickers */}
+                      <tr key={idx} className="hover:bg-slate-50/80">
+                        <td className="py-2 px-2 text-center font-mono text-slate-400">{idx + 1}</td>
+                        <td className="py-2 px-2 text-center font-mono font-bold text-blue-700 bg-blue-50/40">{row.id}</td>
                         <td className="py-2 px-3">
-                          <input
-                            type="text"
-                            required
-                            placeholder="Tên sản phẩm mẫu (Áo sơ mi, Quần tây...)"
-                            value={row.productName}
-                            onChange={(e) => handleUpdateRow(idx, { productName: e.target.value })}
-                            className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-900 focus:ring-1 focus:ring-blue-500"
-                          />
-                          {/* Quick pick chips */}
+                          <div className="flex items-center gap-2">
+                            {row.productImage ? (
+                              <img src={row.productImage} alt="" className="w-8 h-8 rounded object-cover border border-slate-200 shrink-0" />
+                            ) : (
+                              <div className="w-8 h-8 rounded bg-slate-100 border border-slate-200 flex items-center justify-center shrink-0">
+                                <ImageIcon className="w-3.5 h-3.5 text-slate-400" />
+                              </div>
+                            )}
+                            <input
+                              type="text"
+                              required
+                              placeholder="Tên sản phẩm..."
+                              value={row.productName}
+                              onChange={(e) => handleUpdateRow(idx, { productName: e.target.value })}
+                              className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs font-bold text-slate-900"
+                            />
+                          </div>
                           {customerTemplateProducts.length > 0 && (
                             <div className="flex flex-wrap gap-1 mt-1 text-[10px]">
                               {customerTemplateProducts.map((p) => (
                                 <button
-                                  key={p.name}
+                                  key={p.productCode || p.name}
                                   type="button"
                                   onClick={() => handleApplyTemplateToRow(idx, p)}
-                                  className="px-1.5 py-0.2 bg-slate-100 hover:bg-blue-100 hover:text-blue-800 text-slate-600 rounded font-medium cursor-pointer"
-                                  title={`Bấm để điền mẫu: ${p.name}`}
+                                  className="px-1.5 py-0.5 bg-slate-100 hover:bg-blue-100 hover:text-blue-800 text-slate-600 rounded font-medium cursor-pointer"
                                 >
-                                  +{p.name}
+                                  +{p.productCode ? `[${p.productCode}] ` : ''}{p.name}
                                 </button>
                               ))}
                             </div>
                           )}
                         </td>
-
-                        {/* Category */}
-                        <td className="py-2 px-2 text-center">
-                          <input
-                            type="text"
-                            list="bulk-category-list"
-                            value={row.category}
-                            onChange={(e) =>
-                              handleUpdateRow(idx, { category: e.target.value })
-                            }
-                            placeholder="Áo, Quần..."
-                            className="w-full px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-800"
-                          />
-                          <datalist id="bulk-category-list">
-                            {sheetMeta.categories.map((cat) => (
-                              <option key={cat} value={cat} />
-                            ))}
-                          </datalist>
-                        </td>
-
-                        {/* Material */}
                         <td className="py-2 px-2">
-                          <input
-                            type="text"
-                            list="bulk-material-list"
-                            placeholder="KATE, JEAN.."
-                            value={row.material}
-                            onChange={(e) => handleUpdateRow(idx, { material: e.target.value.toUpperCase() })}
-                            className="w-full px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs font-medium uppercase"
-                          />
-                          <datalist id="bulk-material-list">
-                            {sheetMeta.materials.map((mat) => (
-                              <option key={mat} value={mat} />
-                            ))}
-                          </datalist>
+                          <input type="text" list="bulk-cat" value={row.category} onChange={(e) => handleUpdateRow(idx, { category: e.target.value })} className="w-full px-2 py-1 border border-slate-300 rounded-lg text-xs font-semibold" />
+                          <datalist id="bulk-cat">{sheetMeta.categories.map((c) => <option key={c} value={c} />)}</datalist>
                         </td>
-
-                        {/* Color / Size */}
+                        <td className="py-2 px-2">
+                          <input type="text" list="bulk-mat" value={row.material} onChange={(e) => handleUpdateRow(idx, { material: e.target.value.toUpperCase() })} className="w-full px-2 py-1 border border-slate-300 rounded-lg text-xs uppercase" />
+                          <datalist id="bulk-mat">{sheetMeta.materials.map((m) => <option key={m} value={m} />)}</datalist>
+                        </td>
                         <td className="py-2 px-2">
                           <div className="flex gap-1">
-                            <input
-                              type="text"
-                              placeholder="Màu"
-                              value={row.color}
-                              onChange={(e) => handleUpdateRow(idx, { color: e.target.value })}
-                              className="w-1/2 px-1.5 py-1 bg-white border border-slate-300 rounded-lg text-[11px]"
-                            />
-                            <input
-                              type="text"
-                              placeholder="Size"
-                              value={row.size}
-                              onChange={(e) => handleUpdateRow(idx, { size: e.target.value })}
-                              className="w-1/2 px-1.5 py-1 bg-white border border-slate-300 rounded-lg text-[11px]"
-                            />
+                            <input type="text" placeholder="Màu" value={row.color} onChange={(e) => handleUpdateRow(idx, { color: e.target.value })} className="w-1/2 px-1.5 py-1 border border-slate-300 rounded-lg text-[11px]" />
+                            <input type="text" placeholder="Size" value={row.size} onChange={(e) => handleUpdateRow(idx, { size: e.target.value })} className="w-1/2 px-1.5 py-1 border border-slate-300 rounded-lg text-[11px]" />
                           </div>
                         </td>
-
-                        {/* Order Quantity */}
                         <td className="py-2 px-2 text-right">
-                          <input
-                            type="number"
-                            min={1}
-                            required
-                            value={row.orderQty || ''}
-                            onChange={(e) =>
-                              handleUpdateRow(idx, { orderQty: parseInt(e.target.value, 10) || 0 })
-                            }
-                            className="w-20 px-2 py-1 bg-white border border-slate-300 rounded-lg text-right font-mono font-bold text-slate-900 text-xs"
-                          />
+                          <input type="number" min={1} required value={row.orderQty || ''} onChange={(e) => handleUpdateRow(idx, { orderQty: parseInt(e.target.value, 10) || 0 })} className="w-28 px-2.5 py-1 border border-slate-300 rounded-lg text-right font-mono font-bold text-xs" />
                         </td>
-
-                        {/* Unit Price */}
                         <td className="py-2 px-2 text-right">
                           <input
                             type="text"
@@ -704,30 +770,14 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
                             value={row.unitPriceText}
                             onChange={(e) => {
                               const raw = e.target.value.replace(/\D/g, '');
-                              const num = raw ? parseInt(raw, 10) : 0;
-                              handleUpdateRow(idx, {
-                                unitPrice: num,
-                                unitPriceText: formatWithCommas(raw),
-                              });
+                              handleUpdateRow(idx, { unitPrice: raw ? parseInt(raw, 10) : 0, unitPriceText: formatWithCommas(raw) });
                             }}
-                            className="w-28 px-2 py-1 bg-white border border-slate-300 rounded-lg text-right font-mono font-bold text-emerald-800 text-xs"
+                            className="w-40 px-2.5 py-1 border border-slate-300 rounded-lg text-right font-mono font-bold text-emerald-800 text-xs"
                           />
                         </td>
-
-                        {/* Line Estimated Total */}
-                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-900">
-                          {formatVND(lineEst)}
-                        </td>
-
-                        {/* Delete Row Button */}
+                        <td className="py-2 px-3 text-right font-mono font-bold text-slate-900">{formatVND(lineEst)}</td>
                         <td className="py-2 px-2 text-center">
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteRow(idx)}
-                            disabled={rows.length <= 1}
-                            className="p-1 text-slate-400 hover:text-rose-600 disabled:opacity-30 cursor-pointer"
-                            title="Xóa dòng này"
-                          >
+                          <button type="button" onClick={() => handleDeleteRow(idx)} disabled={rows.length <= 1} className="p-1 text-slate-400 hover:text-rose-600 disabled:opacity-30 cursor-pointer">
                             <Trash2 className="w-4 h-4" />
                           </button>
                         </td>
@@ -737,128 +787,167 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
                 </tbody>
               </table>
             </div>
-
-            {/* Bottom table action */}
-            <div className="p-2 bg-slate-50 border-t border-slate-200 flex items-center justify-between text-xs">
-              <button
-                type="button"
-                onClick={handleAddRow}
-                className="px-3 py-1 bg-white hover:bg-slate-100 text-blue-700 border border-slate-300 rounded-lg font-bold text-[11px] flex items-center gap-1 cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>+ Thêm Dòng Mẫu Sản Phẩm</span>
-              </button>
-              <span className="text-slate-500 font-medium">
-                Đang có <strong className="font-mono text-slate-900">{rows.length}</strong> mẫu hàng trong bảng
-              </span>
-            </div>
           </div>
 
-          {/* ======================================================== */}
-          {/* BOTTOM SECTION: FINANCIAL SUMMARY                        */}
-          {/* ======================================================== */}
-          <div className="bg-gradient-to-br from-blue-50/80 to-indigo-50/50 rounded-2xl border border-blue-200 p-4 space-y-3">
+          {/* SECTION 3: FINANCIAL SUMMARY & EXPLICIT PAYMENT OPTION */}
+          <div className="bg-blue-50/70 rounded-2xl border border-blue-200 p-4 space-y-3">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
-              <div className="bg-white p-2.5 rounded-xl border border-blue-200 shadow-2xs">
-                <span className="text-[10px] text-slate-500 block uppercase font-medium">Tổng số lượng đặt</span>
-                <span className="text-base font-bold font-mono text-slate-900">
-                  {formatNumber(batchSummary.totalQty)} <span className="text-xs font-normal">cái</span>
-                </span>
+              <div className="bg-white p-2.5 rounded-xl border border-blue-200">
+                <span className="text-[10px] text-slate-500 block uppercase">Tổng số lượng</span>
+                <span className="text-base font-bold font-mono text-slate-900">{formatNumber(batchSummary.totalQty)} cái</span>
               </div>
-              <div className="bg-white p-2.5 rounded-xl border border-blue-200 shadow-2xs">
-                <span className="text-[10px] text-slate-500 block uppercase font-medium">Cộng tiền hàng</span>
-                <span className="text-base font-bold font-mono text-slate-900">
-                  {formatVND(batchSummary.subtotal)}
-                </span>
+              <div className="bg-white p-2.5 rounded-xl border border-blue-200">
+                <span className="text-[10px] text-slate-500 block uppercase">Cộng tiền hàng</span>
+                <span className="text-base font-bold font-mono text-slate-900">{formatVND(batchSummary.subtotal)}</span>
               </div>
-              <div className="bg-white p-2.5 rounded-xl border border-blue-200 shadow-2xs">
-                <span className="text-[10px] text-slate-500 block uppercase font-medium">Thuế VAT (8%)</span>
-                <span className="text-base font-bold font-mono text-slate-700">
-                  {formatVND(batchSummary.vatAmount)}
-                </span>
+              <div className="bg-white p-2.5 rounded-xl border border-blue-200">
+                <span className="text-[10px] text-slate-500 block uppercase">Thuế VAT ({Math.round(vatRate * 100)}%)</span>
+                <span className="text-base font-bold font-mono text-slate-700">{formatVND(batchSummary.vatAmount)}</span>
               </div>
-              <div className="bg-white p-2.5 rounded-xl border border-blue-200 shadow-2xs">
-                <span className="text-[10px] text-slate-500 block uppercase font-medium">Tổng thanh toán (+VAT)</span>
-                <span className="text-base font-bold font-mono text-blue-700">
-                  {formatVND(batchSummary.grandTotalWithVat)}
-                </span>
+              <div className="bg-white p-2.5 rounded-xl border border-blue-200">
+                <span className="text-[10px] text-slate-500 block uppercase">Tổng thanh toán (+VAT)</span>
+                <span className="text-base font-bold font-mono text-blue-700">{formatVND(batchSummary.grandTotalWithVat)}</span>
               </div>
             </div>
 
-            {/* Deposit settings */}
-            <div className="pt-2 border-t border-blue-200/80 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-3 flex-wrap">
-                <span className="font-bold text-slate-800">Tiền đặt cọc trước ({depositPercent}%):</span>
-                <div className="flex items-center gap-1 flex-wrap">
-                  {[0, 30, 50, 70].map((pct) => (
-                    <button
-                      key={pct}
-                      type="button"
-                      onClick={() => {
-                        setDepositPercent(pct);
-                        setUseCustomDeposit(false);
-                      }}
-                      className={`px-2.5 py-1 rounded-lg font-bold text-[11px] transition-colors ${
-                        !useCustomDeposit && depositPercent === pct
-                          ? pct === 0
-                            ? 'bg-amber-600 text-white shadow-2xs'
-                            : 'bg-blue-600 text-white shadow-2xs'
-                          : 'bg-white text-slate-700 border border-slate-300 hover:bg-slate-100'
-                      }`}
-                      title={pct === 0 ? 'Vải khách cấp - Không cọc' : `Đặt cọc ${pct}%`}
-                    >
-                      {pct === 0 ? '🧵 0% (Vải khách)' : `${pct}%`}
-                    </button>
-                  ))}
+            {/* Explicit Payment Choice */}
+            <div className="pt-2 border-t border-blue-200 space-y-2.5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-bold text-slate-800">Thanh toán khi tạo lô:</span>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMode('unpaid')}
+                    className={`px-3 py-1 rounded-lg font-bold text-[11px] cursor-pointer ${
+                      paymentMode === 'unpaid' ? 'bg-rose-600 text-white' : 'bg-white text-slate-700 border border-slate-300'
+                    }`}
+                  >
+                    Chưa thanh toán (Ghi công nợ)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMode('partial')}
+                    className={`px-3 py-1 rounded-lg font-bold text-[11px] cursor-pointer ${
+                      paymentMode === 'partial' ? 'bg-amber-600 text-white' : 'bg-white text-slate-700 border border-slate-300'
+                    }`}
+                  >
+                    Đặt cọc một phần
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setPaymentMode('full')}
+                    className={`px-3 py-1 rounded-lg font-bold text-[11px] cursor-pointer ${
+                      paymentMode === 'full' ? 'bg-emerald-600 text-white' : 'bg-white text-slate-700 border border-slate-300'
+                    }`}
+                  >
+                    Thanh toán đủ 100%
+                  </button>
                 </div>
 
-                <span className="font-mono font-bold text-emerald-700 text-sm bg-emerald-100 px-2.5 py-0.5 rounded-lg border border-emerald-300">
-                  {formatVND(batchSummary.depositAmount)}
-                </span>
+                <div className="font-mono text-xs text-slate-700">
+                  Đã thu: <strong className="text-emerald-700">{formatVND(batchSummary.depositAmount)}</strong> • Công nợ:{' '}
+                  <strong className="text-rose-600 text-sm">{formatVND(batchSummary.remainingDebt)}</strong>
+                </div>
               </div>
 
-              <div className="font-mono text-xs text-slate-700">
-                Công nợ còn lại sau cọc: <strong className="text-rose-600 font-bold text-sm">{formatVND(batchSummary.remainingDebt)}</strong>
-              </div>
+              {paymentMode !== 'unpaid' && (
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-2.5 bg-white p-3 rounded-xl border border-blue-200">
+                  {paymentMode === 'partial' && (
+                    <div>
+                      <label className="block text-[10px] font-bold text-slate-600 mb-1">Tỷ lệ đặt cọc</label>
+                      <div className="flex gap-1">
+                        {[20, 30, 50, 70].map((pct) => (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() => setDepositPercent(pct)}
+                            className={`px-2 py-1 rounded text-[11px] font-bold cursor-pointer ${
+                              depositPercent === pct ? 'bg-amber-600 text-white' : 'bg-slate-100 text-slate-700'
+                            }`}
+                          >
+                            {pct}%
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">Phương thức</label>
+                    <div className="flex gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setPaymentMethod('Tiền mặt')}
+                        className={`flex-1 py-1.5 rounded text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                          paymentMethod === 'Tiền mặt' ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        <Banknote className="w-3.5 h-3.5" /> Tiền mặt
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPaymentMethod('Chuyển khoản')}
+                        className={`flex-1 py-1.5 rounded text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                          paymentMethod === 'Chuyển khoản' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        <CreditCard className="w-3.5 h-3.5" /> CK
+                      </button>
+                    </div>
+                  </div>
+                  <div>
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">Ngày giờ nhận tiền</label>
+                    <input
+                      type="datetime-local"
+                      value={paidAt}
+                      onChange={(e) => setPaidAt(e.target.value)}
+                      className="w-full px-2 py-1.5 border border-slate-300 rounded-lg font-mono text-[11px]"
+                    />
+                  </div>
+                  <div className={paymentMode === 'full' ? 'sm:col-span-2' : ''}>
+                    <label className="block text-[10px] font-bold text-slate-600 mb-1">Ghi chú giao dịch</label>
+                    <input
+                      type="text"
+                      value={paymentNote}
+                      onChange={(e) => setPaymentNote(e.target.value)}
+                      placeholder="Ghi chú thu tiền..."
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 
           {formError && (
-            <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-medium flex items-center justify-between gap-2 animate-in fade-in">
-              <div className="flex items-center gap-2">
-                <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
-                <span>{formError}</span>
-              </div>
-              <button type="button" onClick={() => setFormError(null)} className="text-rose-500 hover:text-rose-700 cursor-pointer">
-                <X className="w-4 h-4" />
-              </button>
+            <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-medium flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
+              <span>{formError}</span>
             </div>
           )}
 
-          {/* ======================================================== */}
-          {/* MODAL FOOTER ACTIONS                                     */}
-          {/* ======================================================== */}
-          <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 sticky bottom-0 bg-white/95 backdrop-blur-md p-2 -mx-4 -mb-4 px-5 rounded-b-2xl shadow-lg">
+          {/* FOOTER */}
+          <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 sticky bottom-0 bg-white/95 p-2 -mx-4 -mb-4 px-5 rounded-b-2xl shadow-lg">
             <span className="text-[11px] text-slate-500 font-medium">
-              Sẽ tạo {rows.length} mã đơn ({rows.map((r) => r.id).join(', ')}) cho khách sỉ {selectedCustomerName}
+              {combineIntoSingleOrder
+                ? `Sẽ tạo 1 đơn #${singleOrderId || rows[0]?.id} gồm ${rows.length} mặt hàng (${formatNumber(batchSummary.totalQty)} SP) cho ${selectedCustomerName}`
+                : `Sẽ tạo ${rows.length} đơn (${rows.map((r) => r.id).join(', ')}) cho ${selectedCustomerName}`}
             </span>
-
             <div className="flex items-center gap-2.5">
-              <button
-                type="button"
-                onClick={onClose}
-                className="px-4 py-2.5 border border-slate-300 text-slate-700 rounded-xl hover:bg-slate-100 font-semibold text-xs transition-colors cursor-pointer"
-              >
+              <button type="button" onClick={onClose} className="px-4 py-2.5 border border-slate-300 text-slate-700 rounded-xl hover:bg-slate-100 font-semibold text-xs cursor-pointer">
                 Hủy bỏ
               </button>
               <button
                 type="submit"
                 disabled={isSaving || rows.length === 0}
-                className="px-6 py-2.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl font-bold text-xs transition-all shadow-md hover:shadow-lg disabled:opacity-50 flex items-center gap-2 cursor-pointer"
+                className="px-6 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer disabled:opacity-50"
               >
                 <CheckCircle2 className="w-4 h-4" />
                 <span>
-                  {isSaving ? 'Đang lưu tất cả...' : `✅ LƯU TẤT CẢ ${rows.length} ĐƠN HÀNG NÀY`}
+                  {isSaving
+                    ? 'Đang lưu...'
+                    : combineIntoSingleOrder
+                    ? `Lưu Đơn #${singleOrderId || rows[0]?.id} (${rows.length} mặt hàng)`
+                    : `Lưu ${rows.length} đơn hàng`}
                 </span>
               </button>
             </div>

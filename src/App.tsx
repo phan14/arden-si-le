@@ -6,46 +6,82 @@ import { OrdersTableView } from './components/OrdersTableView';
 import { CustomersView } from './components/CustomersView';
 import { VatBatchView } from './components/VatBatchView';
 import { PrintDocumentsView } from './components/PrintDocumentsView';
-import { OrderFormModal } from './components/OrderFormModal';
+import { OrderFormModal, InitialOrderPaymentPayload } from './components/OrderFormModal';
 import { SimpleBillModal } from './components/SimpleBillModal';
 import { PartialDeliveryModal } from './components/PartialDeliveryModal';
 import { BulkOrderFormModal } from './components/BulkOrderFormModal';
 import { GoogleSheetsSyncModal } from './components/GoogleSheetsSyncModal';
-import { SystemMaintenanceModal } from './components/SystemMaintenanceModal';
+import { SystemMaintenanceModal, SystemBackupPayload } from './components/SystemMaintenanceModal';
 import { QuotationModal } from './components/QuotationModal';
-import { ContractsView } from './components/ContractsView';
-import { ContractModal } from './components/ContractModal';
 import { ProductionKanbanView } from './components/ProductionKanbanView';
-import { ActiveTab, Order, Customer, CustomerProduct, OrderFilterOptions, Contract } from './types/order';
+import { PaymentModal } from './components/PaymentModal';
+import { PaymentHistoryView } from './components/PaymentHistoryView';
+import { SyncManagementView } from './components/SyncManagementView';
 import {
+  INITIAL_DEMO_PAYMENTS,
+  INITIAL_DEMO_VAT_INVOICES,
+  INITIAL_DEMO_DELIVERIES,
+  INITIAL_DEMO_ALLOCATIONS,
+  INITIAL_DEMO_ADVANCES,
+} from './data/seedDemoExtras';
+import {
+  ActiveTab,
+  Order,
+  Customer,
+  CustomerProduct,
+  CustomerAdvance,
+  DeliveryRecord,
+  OrderFilterOptions,
+  PaymentAllocation,
+  PaymentTransaction,
+  SalesReturnRecord,
+  VatInvoice,
+  ValueAdjustmentRecord,
+  OperatorSession,
+  PaymentMethod,
+} from './types/order';
+import {
+  ORDERS_CACHE_KEY,
   subscribeOrders,
   saveOrder,
   deleteOrder,
   toggleOrderConfirmation,
   batchUpdateVatStatus,
   batchReplaceOrders,
+  upsertOrdersToFirestore,
   resetToOriginalSeedData,
   getLocalCachedOrders,
   loadSampleOrders,
+  flushOfflineSyncQueue,
+  subscribeOfflineQueueCount,
 } from './services/orderService';
 import {
-  subscribeContracts,
-  saveContract,
-  deleteContract,
-  getLocalCachedContracts,
-  resetToOriginalSeedContracts,
-  loadSampleContracts,
-} from './services/contractService';
-import {
   getSavedSyncConfig,
-  pushOrdersToSheet,
+  saveSyncConfig,
+  getSpreadsheetMetadata,
   pullOrdersFromSheet,
-  pushCustomersToSheet,
   pullCustomersFromSheet,
   subscribeSyncConfig,
 } from './services/googleSheetsService';
+import {
+  SHEET_TABS,
+  SYNC_LOGS_CACHE_KEY,
+  SYNC_QUEUE_CACHE_KEY,
+  SYNC_ERRORS_CACHE_KEY,
+  SYNC_CONFLICTS_CACHE_KEY,
+  DATA_AUDIT_CACHE_KEY,
+  DATA_VERSIONS_CACHE_KEY,
+  enqueueTwoWaySync,
+  subscribeTwoWayQueueCount,
+  processTwoWaySyncQueue,
+  pushAllToGoogleSheets,
+  pullAllFromGoogleSheets,
+  hydrateTwoWayLedgersFromFirestore,
+  getLocalSyncQueue,
+} from './services/googleSheetsTwoWayService';
 import { getAccessToken } from './services/googleAuthService';
 import {
+  CUSTOMERS_CACHE_KEY,
   subscribeCustomers,
   saveCustomer,
   deleteCustomer,
@@ -54,16 +90,100 @@ import {
   resetToOriginalSeedCustomers,
   loadSampleCustomers,
 } from './services/customerService';
+import {
+  DELIVERIES_CACHE_KEY,
+  subscribeDeliveries,
+  getLocalCachedDeliveries,
+  createDeliveryBatch,
+  batchReplaceDeliveries,
+  clearAllDeliveries,
+  CreateDeliveryLineInput,
+} from './services/deliveryService';
+import {
+  PAYMENTS_CACHE_KEY,
+  ALLOCATIONS_CACHE_KEY,
+  ADVANCES_CACHE_KEY,
+  SALES_RETURNS_CACHE_KEY,
+  VALUE_ADJUSTMENTS_CACHE_KEY,
+  subscribePayments,
+  getLocalCachedPayments,
+  subscribePaymentAllocations,
+  getLocalCachedPaymentAllocations,
+  subscribeCustomerAdvances,
+  getLocalCachedCustomerAdvances,
+  subscribeSalesReturns,
+  subscribeValueAdjustments,
+  bootstrapLegacyPaymentsIfNeeded,
+  recordAllocatedPayment,
+  applyCustomerAdvanceToDeliveries,
+  recordOrderPayment,
+  recordBatchPayments,
+  batchReplacePayments,
+  batchReplacePaymentAllocations,
+  batchReplaceCustomerAdvances,
+  batchReplaceSalesReturns,
+  batchReplaceValueAdjustments,
+  clearAllPayments,
+  clearAllPaymentAllocations,
+  clearAllCustomerAdvances,
+  clearAllSalesReturns,
+  clearAllValueAdjustments,
+  reversePaymentTransaction,
+  recordSalesReturn,
+  cancelOrderSafely,
+  getLocalCachedSalesReturns,
+  getLocalCachedValueAdjustments,
+} from './services/paymentService';
+import {
+  VAT_CACHE_KEY,
+  subscribeVatInvoices,
+  getLocalCachedVatInvoices,
+  createVatInvoice,
+  cancelVatInvoice,
+  batchReplaceVatInvoices,
+  clearAllVatInvoices,
+  CreateVatInvoiceInput,
+} from './services/vatInvoiceService';
+import {
+  getSavedOperatorSession,
+  saveOperatorSession,
+} from './services/operatorService';
+import {
+  hydrateCachesFromIndexedDb,
+  hasCollectionCache,
+} from './utils/localCacheDb';
 import { testConnection } from './firebase';
-import { extractCustomersFromOrders } from './utils/customerProductUtils';
-import { CheckCircle2, LayoutDashboard, TableProperties, Users, Receipt, Menu as MenuIcon, FileText, Layers } from 'lucide-react';
+import { extractCustomersFromOrders, orderBelongsToCustomer } from './utils/customerProductUtils';
+import { calculateDeadlineExcludingSundays, recalculateOrder } from './utils/orderCalculations';
+import { CheckCircle2, LayoutDashboard, TableProperties, Users, Menu as MenuIcon, Layers } from 'lucide-react';
 
 export default function App() {
   const [orders, setOrders] = useState<Order[]>(() => getLocalCachedOrders());
   const [customers, setCustomers] = useState<Customer[]>(() => getLocalCachedCustomers());
-  const [contracts, setContracts] = useState<Contract[]>(() => getLocalCachedContracts());
+  const [deliveries, setDeliveries] = useState<DeliveryRecord[]>(() => getLocalCachedDeliveries());
+  const [payments, setPayments] = useState<PaymentTransaction[]>(() => getLocalCachedPayments());
+  const [paymentAllocations, setPaymentAllocations] = useState<PaymentAllocation[]>(() =>
+    getLocalCachedPaymentAllocations()
+  );
+  const [customerAdvances, setCustomerAdvances] = useState<CustomerAdvance[]>(() =>
+    getLocalCachedCustomerAdvances()
+  );
+  const [vatInvoices, setVatInvoices] = useState<VatInvoice[]>(() => getLocalCachedVatInvoices());
+  const [salesReturns, setSalesReturns] = useState<SalesReturnRecord[]>(() =>
+    getLocalCachedSalesReturns()
+  );
+  const [valueAdjustments, setValueAdjustments] = useState<ValueAdjustmentRecord[]>(() =>
+    getLocalCachedValueAdjustments()
+  );
+  const [operator, setOperator] = useState<OperatorSession>(() => getSavedOperatorSession());
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
-  const [isOnline, setIsOnline] = useState<boolean>(true);
+  const [customersViewMode, setCustomersViewMode] = useState<'customers' | 'catalog'>('customers');
+  const [isOnline, setIsOnline] = useState<boolean>(
+    typeof navigator !== 'undefined' ? navigator.onLine !== false : true
+  );
+  const [offlineQueueCount, setOfflineQueueCount] = useState<number>(0);
+  const [twoWayQueueCount, setTwoWayQueueCount] = useState<number>(0);
+  const pendingOfflineCount = offlineQueueCount + twoWayQueueCount;
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [orderToEdit, setOrderToEdit] = useState<Order | null>(null);
@@ -107,17 +227,17 @@ export default function App() {
     setIsQuotationOpen(true);
   };
 
-  // Legal Contract Modal state
-  const [isContractModalOpen, setIsContractModalOpen] = useState(false);
-  const [contractToEdit, setContractToEdit] = useState<Contract | null>(null);
-  const [prefillContractData, setPrefillContractData] = useState<{
-    customerName?: string;
-    initialOrders?: Order[];
-    initialTemplate?: 'HD-02' | 'HD-03';
-  } | undefined>(undefined);
-
   // System Maintenance Modal
   const [isMaintenanceOpen, setIsMaintenanceOpen] = useState(false);
+
+  // Payment Confirmation Modal state
+  const [paymentModalState, setPaymentModalState] = useState<{
+    isOpen: boolean;
+    order?: Order | null;
+    delivery?: DeliveryRecord | null;
+    customer?: Customer | null;
+    unpaidOrders?: Order[];
+  }>({ isOpen: false });
 
   // In-app Confirmation Dialog (avoiding window.confirm in iframe)
   const [confirmDialog, setConfirmDialog] = useState<{
@@ -126,52 +246,224 @@ export default function App() {
     onConfirm: () => void;
   } | null>(null);
 
-  // Sync pending local changes to Google Sheet on startup if access token is available
-  useEffect(() => {
-    getAccessToken().then(async (token) => {
-      if (token && localStorage.getItem('garment_pending_sheet_push') === 'true') {
-        const syncConfig = getSavedSyncConfig();
-        if (syncConfig?.spreadsheetId) {
-          try {
-            const currentLocal = getLocalCachedOrders();
-            await pushOrdersToSheet(
-              token,
-              syncConfig.spreadsheetId,
-              syncConfig.sheetName || 'Đơn hàng chi tiết',
-              currentLocal
-            );
-            localStorage.removeItem('garment_pending_sheet_push');
-          } catch (err) {
-            console.warn('Pending push on startup skipped:', err);
+  const buildLatestSyncPools = (
+    overrides?: Partial<{
+      orders: Order[];
+      customers: Customer[];
+      deliveries: DeliveryRecord[];
+      payments: PaymentTransaction[];
+      allocations: PaymentAllocation[];
+      advances: CustomerAdvance[];
+      salesReturns: SalesReturnRecord[];
+      valueAdjustments: ValueAdjustmentRecord[];
+      vatInvoices: VatInvoice[];
+    }>
+  ) => ({
+    customers: overrides?.customers ?? getLocalCachedCustomers(),
+    orders: overrides?.orders ?? getLocalCachedOrders(),
+    deliveries: overrides?.deliveries ?? getLocalCachedDeliveries(),
+    payments: overrides?.payments ?? getLocalCachedPayments(),
+    allocations: overrides?.allocations ?? getLocalCachedPaymentAllocations(),
+    advances: overrides?.advances ?? getLocalCachedCustomerAdvances(),
+    salesReturns: overrides?.salesReturns ?? getLocalCachedSalesReturns(),
+    valueAdjustments: overrides?.valueAdjustments ?? getLocalCachedValueAdjustments(),
+    vatInvoices: overrides?.vatInvoices ?? getLocalCachedVatInvoices(),
+    operatorName: operator?.name || 'Nhân viên xưởng',
+  });
+
+  const flushTwoWayQueueIfReady = async (silent = true) => {
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    const syncConfig = getSavedSyncConfig();
+    if (!syncConfig?.spreadsheetId) return;
+    const hasPendingTwoWay =
+      getLocalSyncQueue().some((q) => q.status === 'pending' || q.status === 'failed') ||
+      localStorage.getItem('garment_pending_sheet_push') === 'true';
+    if (!hasPendingTwoWay) return;
+
+    try {
+      const token = await getAccessToken();
+      if (!token) return;
+      const pools = buildLatestSyncPools();
+      const qCount = getLocalSyncQueue().filter(
+        (q) => q.status === 'pending' || q.status === 'failed'
+      ).length;
+      if (qCount > 0) {
+        const res = await processTwoWaySyncQueue(token, syncConfig.spreadsheetId, pools);
+        if (res.failed === 0 && res.processed > 0) {
+          localStorage.removeItem('garment_pending_sheet_push');
+          saveSyncConfig({ ...syncConfig, lastSyncedAt: new Date().toISOString() });
+          if (!silent) {
+            showToast(`✓ Đã tự động đồng bộ ${res.processed} thay đổi từ hàng đợi lên 18 tab Google Sheets!`);
           }
         }
+      } else if (localStorage.getItem('garment_pending_sheet_push') === 'true') {
+        const pushRes = await pushAllToGoogleSheets(token, syncConfig.spreadsheetId, pools);
+        if (pushRes.errors.length === 0) {
+          localStorage.removeItem('garment_pending_sheet_push');
+          saveSyncConfig({ ...syncConfig, lastSyncedAt: new Date().toISOString() });
+        }
       }
-    }).catch(() => {});
-  }, []);
-
-  // Real-time Firestore sync & test connection
-  useEffect(() => {
-    testConnection().then((connected) => setIsOnline(connected));
-
-    // Only seed sample test data on very first visit when localStorage has never been initialized
-    if (localStorage.getItem('garment_orders_cache_v2') === null) {
-      loadSampleOrders().then(() => setOrders(getLocalCachedOrders()));
-      loadSampleCustomers().then(() => setCustomers(getLocalCachedCustomers()));
-      loadSampleContracts().then(() => setContracts(getLocalCachedContracts()));
+    } catch (err) {
+      console.warn('Two-way queue flush notice:', err);
     }
+  };
+
+  // Real-time Firestore sync, IndexedDB hydration, offline queue flush & test connection
+  useEffect(() => {
+    let isMounted = true;
+    const unsubscribeQueue = subscribeOfflineQueueCount((cnt) => {
+      if (isMounted) setOfflineQueueCount(cnt);
+    });
+    const unsubscribeTwoWayQueue = subscribeTwoWayQueueCount((cnt) => {
+      if (isMounted) setTwoWayQueueCount(cnt);
+    });
+
+    testConnection().then((connected) => {
+      if (!isMounted) return;
+      const effectiveOnline = connected && (typeof navigator === 'undefined' || navigator.onLine !== false);
+      setIsOnline(effectiveOnline);
+      if (effectiveOnline) {
+        flushOfflineSyncQueue()
+          .then((res) => {
+            if (isMounted && res.synced > 0) {
+              showToast(`✓ Đã tự động đồng bộ ${res.synced} thay đổi từ hàng đợi offline!`);
+            }
+          })
+          .catch(() => {});
+        void flushTwoWayQueueIfReady(true);
+      }
+    });
+
+    const handleOnline = () => {
+      setIsOnline(true);
+      flushOfflineSyncQueue()
+        .then((res) => {
+          if (res.synced > 0) {
+            showToast(`✓ Đã tự động đồng bộ ${res.synced} thay đổi từ hàng đợi offline!`);
+          }
+        })
+        .catch(() => {});
+      void flushTwoWayQueueIfReady(false);
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    const periodicFlushTimer = setInterval(() => {
+      const cfg = getSavedSyncConfig();
+      if (cfg?.autoSync !== false && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+        void flushTwoWayQueueIfReady(true);
+      }
+    }, 30000);
+
+    (async () => {
+      await hydrateCachesFromIndexedDb([
+        ORDERS_CACHE_KEY,
+        CUSTOMERS_CACHE_KEY,
+        DELIVERIES_CACHE_KEY,
+        PAYMENTS_CACHE_KEY,
+        ALLOCATIONS_CACHE_KEY,
+        ADVANCES_CACHE_KEY,
+        VAT_CACHE_KEY,
+        SALES_RETURNS_CACHE_KEY,
+        VALUE_ADJUSTMENTS_CACHE_KEY,
+        SYNC_LOGS_CACHE_KEY,
+        SYNC_QUEUE_CACHE_KEY,
+        SYNC_ERRORS_CACHE_KEY,
+        SYNC_CONFLICTS_CACHE_KEY,
+        DATA_AUDIT_CACHE_KEY,
+        DATA_VERSIONS_CACHE_KEY,
+      ]);
+      if (!isMounted) return;
+      void hydrateTwoWayLedgersFromFirestore();
+
+      // Only seed sample test data on very first visit when neither localStorage nor IndexedDB was initialized
+      if (!hasCollectionCache(ORDERS_CACHE_KEY)) {
+        localStorage.setItem('arden_demo_arden10_v1', 'true');
+        loadSampleOrders().then((seeded) => {
+          if (isMounted) setOrders(seeded);
+        });
+        loadSampleCustomers().then(() => {
+          if (isMounted) setCustomers(getLocalCachedCustomers());
+        });
+        batchReplaceDeliveries(INITIAL_DEMO_DELIVERIES).then((d) => isMounted && setDeliveries(d));
+        batchReplacePayments(INITIAL_DEMO_PAYMENTS).then((p) => isMounted && setPayments(p));
+        batchReplacePaymentAllocations(INITIAL_DEMO_ALLOCATIONS).then(
+          (a) => isMounted && setPaymentAllocations(a)
+        );
+        batchReplaceCustomerAdvances(INITIAL_DEMO_ADVANCES).then(
+          (adv) => isMounted && setCustomerAdvances(adv)
+        );
+        batchReplaceVatInvoices(INITIAL_DEMO_VAT_INVOICES).then(
+          (v) => isMounted && setVatInvoices(v)
+        );
+      } else {
+        const existingCachedOrders = getLocalCachedOrders();
+        const existingDeliveries = getLocalCachedDeliveries();
+        const oldDemoIds = new Set(['DN1', 'DN2', 'DN3', 'DN4', 'DN5', 'DN6', 'DN7', 'DN8']);
+        const isPureOldDemo =
+          existingCachedOrders.length <= 8 &&
+          existingCachedOrders.every((o) => oldDemoIds.has(o.id)) &&
+          !existingCachedOrders.some((o) => o.id === 'DN9');
+
+        if (
+          localStorage.getItem('arden_demo_arden10_v1') !== 'true' &&
+          existingDeliveries.length === 0 &&
+          isPureOldDemo
+        ) {
+          localStorage.setItem('arden_demo_arden10_v1', 'true');
+          loadSampleOrders().then((seeded) => isMounted && setOrders(seeded));
+          loadSampleCustomers().then(() => isMounted && setCustomers(getLocalCachedCustomers()));
+          batchReplaceDeliveries(INITIAL_DEMO_DELIVERIES).then((d) => isMounted && setDeliveries(d));
+          batchReplacePayments(INITIAL_DEMO_PAYMENTS).then((p) => isMounted && setPayments(p));
+          batchReplacePaymentAllocations(INITIAL_DEMO_ALLOCATIONS).then(
+            (a) => isMounted && setPaymentAllocations(a)
+          );
+          batchReplaceCustomerAdvances(INITIAL_DEMO_ADVANCES).then(
+            (adv) => isMounted && setCustomerAdvances(adv)
+          );
+          batchReplaceVatInvoices(INITIAL_DEMO_VAT_INVOICES).then(
+            (v) => isMounted && setVatInvoices(v)
+          );
+          showToast(
+            '✓ Đã tự động cập nhật bộ Demo mới: đơn nhiều mặt hàng DN9, 5 phiếu giao GH-, phân bổ FIFO & cọc trả trước!'
+          );
+        } else {
+          localStorage.setItem('arden_demo_arden10_v1', 'true');
+          bootstrapLegacyPaymentsIfNeeded(existingCachedOrders);
+          setOrders(existingCachedOrders);
+          setCustomers(getLocalCachedCustomers());
+          setDeliveries(existingDeliveries);
+          setPayments(getLocalCachedPayments());
+          setPaymentAllocations(getLocalCachedPaymentAllocations());
+          setCustomerAdvances(getLocalCachedCustomerAdvances());
+          setVatInvoices(getLocalCachedVatInvoices());
+          setSalesReturns(getLocalCachedSalesReturns());
+          setValueAdjustments(getLocalCachedValueAdjustments());
+        }
+      }
+    })();
 
     const unsubscribeOrders = subscribeOrders(
       (updatedOrders) => {
         setOrders(updatedOrders);
-        // Ensure customers state always includes any customers present in orders
+        bootstrapLegacyPaymentsIfNeeded(updatedOrders);
+        setPayments(getLocalCachedPayments());
         const currentCusts = getLocalCachedCustomers();
         const mergedCusts = extractCustomersFromOrders(updatedOrders, currentCusts);
         if (mergedCusts.length > currentCusts.length) {
-          batchReplaceCustomers(mergedCusts).then(setCustomers);
+          const existingIds = new Set(currentCusts.map((c) => c.id));
+          const addedCusts = mergedCusts.filter((c) => !existingIds.has(c.id));
+          addedCusts.forEach((nc) => {
+            void saveCustomer(nc);
+          });
+          setCustomers(mergedCusts);
         }
       },
       (onlineState) => {
-        setIsOnline(onlineState);
+        setIsOnline(onlineState && (typeof navigator === 'undefined' || navigator.onLine !== false));
       }
     );
 
@@ -181,8 +473,32 @@ export default function App() {
       setCustomers(mergedCusts);
     });
 
-    const unsubscribeContracts = subscribeContracts((updatedContracts) => {
-      setContracts(updatedContracts);
+    const unsubscribeDeliveries = subscribeDeliveries((updatedDeliveries) => {
+      setDeliveries(updatedDeliveries);
+    });
+
+    const unsubscribePayments = subscribePayments((updatedPayments) => {
+      setPayments(updatedPayments);
+    });
+
+    const unsubscribeAllocations = subscribePaymentAllocations((updatedAllocations) => {
+      setPaymentAllocations(updatedAllocations);
+    });
+
+    const unsubscribeAdvances = subscribeCustomerAdvances((updatedAdvances) => {
+      setCustomerAdvances(updatedAdvances);
+    });
+
+    const unsubscribeVatInvoices = subscribeVatInvoices((updatedInvoices) => {
+      setVatInvoices(updatedInvoices);
+    });
+
+    const unsubscribeSalesReturns = subscribeSalesReturns((updatedReturns) => {
+      setSalesReturns(updatedReturns);
+    });
+
+    const unsubscribeValueAdjustments = subscribeValueAdjustments((updatedAdjustments) => {
+      setValueAdjustments(updatedAdjustments);
     });
 
     const unsubscribeSyncConfig = subscribeSyncConfig(() => {
@@ -190,41 +506,24 @@ export default function App() {
     });
 
     return () => {
+      isMounted = false;
+      clearInterval(periodicFlushTimer);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      unsubscribeQueue();
+      unsubscribeTwoWayQueue();
       unsubscribeOrders();
       unsubscribeCustomers();
-      unsubscribeContracts();
+      unsubscribeDeliveries();
+      unsubscribePayments();
+      unsubscribeAllocations();
+      unsubscribeAdvances();
+      unsubscribeVatInvoices();
+      unsubscribeSalesReturns();
+      unsubscribeValueAdjustments();
       unsubscribeSyncConfig();
     };
   }, []);
-
-  // Handlers for Contracts
-  const handleOpenCreateContract = (customerName?: string, initialOrders?: Order[], initialTemplate?: 'HD-02' | 'HD-03') => {
-    setContractToEdit(null);
-    setPrefillContractData({ customerName, initialOrders, initialTemplate });
-    setIsContractModalOpen(true);
-  };
-
-  const handleEditContract = (contract: Contract) => {
-    setContractToEdit(contract);
-    setPrefillContractData(undefined);
-    setIsContractModalOpen(true);
-  };
-
-  const handleSaveContract = async (contract: Contract) => {
-    await saveContract(contract);
-    showToast(`Đã lưu hợp đồng "${contract.contractNumber}" thành công!`);
-  };
-
-  const handleDeleteContract = (contractId: string) => {
-    setConfirmDialog({
-      title: 'Xóa hợp đồng',
-      message: 'Bạn có chắc chắn muốn xóa hợp đồng này khỏi hệ thống? Hành động này không thể hoàn tác.',
-      onConfirm: async () => {
-        await deleteContract(contractId);
-        showToast('Đã xóa hợp đồng thành công!');
-      },
-    });
-  };
 
   // Handlers for orders
   const handleOpenCreateModal = (customerCode?: string, productName?: string) => {
@@ -246,82 +545,96 @@ export default function App() {
     if (cust) {
       const existing = cust.customProducts || [];
       const updated = [...existing, product];
-      await saveCustomer({ ...cust, customProducts: updated });
+      const nextCustomers = await saveCustomer({ ...cust, customProducts: updated });
+      setCustomers(nextCustomers);
+      enqueueTwoWaySync('catalog', customerId, 'update', { customerId, productName: product.name });
       showToast(`Đã lưu "${product.name}" vào danh mục riêng của ${cust.name}!`);
+      triggerGoogleSheetAutoSync(undefined, nextCustomers);
     }
   };
 
   const syncTimeoutRef = React.useRef<any>(null);
   const isSyncingRef = React.useRef<boolean>(false);
+  const pendingResyncRef = React.useRef<boolean>(false);
 
   const triggerGoogleSheetAutoSync = (customOrders?: Order[], customCustomers?: Customer[]) => {
     const syncConfig = getSavedSyncConfig();
     localStorage.setItem('garment_pending_sheet_push', 'true');
 
     if (!syncConfig?.spreadsheetId) {
-      showToast('⚠️ Đã lưu trên App! Hãy bấm nút "GG Sheet" ở góc trên để kết nối bảng tính đồng bộ.');
+      showToast('⚠️ Đã lưu trên App & Hàng đợi! Hãy kết nối Google Sheet trong mục Đồng bộ để đẩy lên Sheet.');
       return;
     }
 
     if (syncConfig.autoSync === false) return;
 
-    // Debounce Google Sheet auto-push by 1000ms so multiple saves/edits don't hammer the API or freeze buttons
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      showToast('⚠️ Mất kết nối mạng — thay đổi đã được đưa vào Hàng đợi (CHỜ ĐỒNG BỘ).');
+      return;
+    }
+
+    // Debounce Google Sheet auto-push by 1000ms so multiple saves/edits don't hammer the API
     if (syncTimeoutRef.current) {
       clearTimeout(syncTimeoutRef.current);
     }
 
     syncTimeoutRef.current = setTimeout(() => {
-      if (isSyncingRef.current) return;
+      if (isSyncingRef.current) {
+        pendingResyncRef.current = true;
+        return;
+      }
       isSyncingRef.current = true;
 
       getAccessToken()
         .then(async (token) => {
           if (token) {
-            const currentOrdersToPush = customOrders !== undefined ? customOrders : getLocalCachedOrders();
-            const currentCustomersToPush = customCustomers !== undefined ? customCustomers : getLocalCachedCustomers();
+            const pools = buildLatestSyncPools({
+              orders: customOrders,
+              customers: customCustomers,
+            });
+            const pendingCount = getLocalSyncQueue().filter(
+              (q) => q.status === 'pending' || q.status === 'failed'
+            ).length;
 
-            // 1. Push orders to Orders sheet
-            const resOrders = await pushOrdersToSheet(
-              token,
-              syncConfig.spreadsheetId,
-              syncConfig.sheetName || 'QuanLyDonHang',
-              currentOrdersToPush
-            );
-
-            // 2. Push customers to Customers sheet
-            let resCusts = { updatedRows: 0 };
-            try {
-              resCusts = await pushCustomersToSheet(
-                token,
-                syncConfig.spreadsheetId,
-                currentCustomersToPush,
-                syncConfig.customerSheetName || 'KhachHang'
-              );
-            } catch (custErr) {
-              console.warn('Customer sheet auto push notice:', custErr);
+            let hadErrors = false;
+            if (pendingCount > 0) {
+              const qRes = await processTwoWaySyncQueue(token, syncConfig.spreadsheetId, pools);
+              hadErrors = qRes.failed > 0;
+            } else {
+              const pushRes = await pushAllToGoogleSheets(token, syncConfig.spreadsheetId, pools);
+              hadErrors = pushRes.errors.length > 0;
             }
 
-            localStorage.removeItem('garment_pending_sheet_push');
-            showToast(
-              currentOrdersToPush.length === 0 && currentCustomersToPush.length === 0
-                ? `✓ Đã đồng bộ xóa sạch toàn bộ dòng trên cả 2 sheet Đơn Hàng & Khách Hàng!`
-                : `✓ Đã tự động đồng bộ ${currentOrdersToPush.length} đơn hàng & ${currentCustomersToPush.length} khách hàng lên Google Sheet!`
-            );
+            if (!hadErrors) {
+              localStorage.removeItem('garment_pending_sheet_push');
+              saveSyncConfig({ ...syncConfig, lastSyncedAt: new Date().toISOString() });
+              showToast(
+                pools.orders.length === 0 && pools.customers.length === 0
+                  ? `✓ Đã đồng bộ xóa sạch toàn bộ dòng trên Google Sheets!`
+                  : `✓ Đã tự động đồng bộ 2 chiều (${pools.orders.length} đơn, ${pools.customers.length} khách) lên Google Sheets!`
+              );
+            } else {
+              showToast('⚠️ Đồng bộ Google Sheets có lỗi — mục đã được giữ trong Hàng đợi để thử lại.');
+            }
           } else {
-            showToast(`⚠️ Đã lưu trên App! Hãy bấm nút "GG Sheet" để gia hạn đăng nhập Google và đồng bộ lên Sheet.`);
+            showToast('⚠️ Đã lưu trên App & Hàng đợi! Đăng nhập Google để đẩy lên Google Sheets.');
           }
         })
         .catch((e) => {
           console.warn('Google Sheet auto sync failed:', e);
-          showToast(`⚠️ Đồng bộ Google Sheet chưa hoàn tất: ${e.message || 'Hãy bấm nút GG Sheet để đẩy lại'}`);
+          showToast(`⚠️ Đồng bộ Google Sheet tạm hoãn (${e.message || 'Chờ thử lại trong Hàng đợi'})`);
         })
         .finally(() => {
           isSyncingRef.current = false;
+          if (pendingResyncRef.current) {
+            pendingResyncRef.current = false;
+            triggerGoogleSheetAutoSync();
+          }
         });
     }, 1000);
   };
 
-  // Pull latest orders & customers directly from Google Sheet (used when user clicks "Lấy dữ liệu từ GG Sheet")
+  // Pull latest orders & customers directly from Google Sheet (preserving multi-item & financial ledgers)
   const handleSyncFromSheet = async (silent = false): Promise<Order[] | null> => {
     const syncConfig = getSavedSyncConfig();
     if (!syncConfig?.spreadsheetId) {
@@ -340,14 +653,45 @@ export default function App() {
         return null;
       }
 
-      // 1. Pull orders
+      const pools = buildLatestSyncPools();
+      const meta = await getSpreadsheetMetadata(token, syncConfig.spreadsheetId).catch(() => null);
+      const hasTwoWaySchema = Boolean(
+        meta?.sheetNames.includes(SHEET_TABS.ORDERS) ||
+          meta?.sheetNames.includes(SHEET_TABS.CUSTOMERS)
+      );
+
+      if (hasTwoWaySchema) {
+        const pullRes = await pullAllFromGoogleSheets(token, syncConfig.spreadsheetId, pools);
+        if (pullRes.touchedCustomerIds.length > 0) {
+          const touchedSet = new Set(pullRes.touchedCustomerIds);
+          setCustomers(pullRes.updatedCustomers);
+          for (const c of pullRes.updatedCustomers.filter((x) => touchedSet.has(x.id))) {
+            await saveCustomer(c);
+          }
+        }
+        if (pullRes.touchedOrderIds.length > 0) {
+          const touchedSet = new Set(pullRes.touchedOrderIds);
+          const touchedOrders = pullRes.updatedOrders.filter((o) => touchedSet.has(o.id));
+          const saved = await upsertOrdersToFirestore(touchedOrders, pullRes.updatedOrders);
+          setOrders(saved);
+        }
+        if (!silent) {
+          showToast(
+            pullRes.conflicts.length > 0 || pullRes.errors.length > 0
+              ? `⚠️ Kéo ${pullRes.pulledCount} cập nhật hợp lệ (có ${pullRes.conflicts.length} xung đột / ${pullRes.errors.length} cảnh báo)`
+              : `✓ Đã kiểm tra & đồng bộ ${pullRes.pulledCount} cập nhật hợp lệ từ Google Sheet!`
+          );
+        }
+        return pullRes.updatedOrders;
+      }
+
+      // Legacy-only spreadsheet fallback: non-destructive merge that preserves DN9.items & payment ledgers
       const pulledOrders = await pullOrdersFromSheet(
         token,
         syncConfig.spreadsheetId,
         syncConfig.sheetName || 'QuanLyDonHang'
       );
 
-      // 2. Pull customers
       let pulledCustomers: Customer[] = [];
       try {
         pulledCustomers = await pullCustomersFromSheet(
@@ -360,18 +704,75 @@ export default function App() {
       }
 
       if (pulledOrders.length > 0 || pulledCustomers.length > 0) {
-        if (pulledOrders.length > 0) {
-          const savedOrders = await batchReplaceOrders(pulledOrders);
+        const currentOrders = getLocalCachedOrders();
+        const existingMap = new Map<string, Order>(currentOrders.map((o) => [o.id, o]));
+        const mergedOrders: Order[] = currentOrders.map((o) => ({ ...o }));
+        const touchedOrders: Order[] = [];
+
+        for (const imp of pulledOrders) {
+          const existing = existingMap.get(imp.id);
+          if (existing) {
+            const updatedOrder: Order = {
+              ...existing,
+              customerName: imp.customerName || existing.customerName,
+              customerCode: imp.customerCode || existing.customerCode,
+              productName: imp.productName || existing.productName,
+              dueDate: imp.dueDate || existing.dueDate,
+              notes: imp.notes ?? existing.notes,
+            };
+            if (JSON.stringify(updatedOrder) !== JSON.stringify(existing)) {
+              const idx = mergedOrders.findIndex((x) => x.id === imp.id);
+              if (idx >= 0) mergedOrders[idx] = updatedOrder;
+              touchedOrders.push(updatedOrder);
+            }
+          } else {
+            mergedOrders.unshift(imp);
+            touchedOrders.push(imp);
+          }
+        }
+
+        if (touchedOrders.length > 0) {
+          const savedOrders = await upsertOrdersToFirestore(touchedOrders, mergedOrders);
           setOrders(savedOrders);
         }
-        const currentCusts = pulledCustomers.length > 0 ? pulledCustomers : getLocalCachedCustomers();
-        const mergedCusts = extractCustomersFromOrders(pulledOrders, currentCusts);
-        await batchReplaceCustomers(mergedCusts);
-        setCustomers(mergedCusts);
-        if (!silent) {
-          showToast(`✓ Đã lấy ${pulledOrders.length} đơn hàng & ${mergedCusts.length} khách hàng từ Google Sheet!`);
+
+        const currentCusts = getLocalCachedCustomers();
+        const custMap = new Map<string, Customer>(currentCusts.map((c) => [c.id, c]));
+        const touchedCusts: Customer[] = [];
+        for (const ic of pulledCustomers) {
+          const ec = custMap.get(ic.id);
+          if (ec) {
+            const updatedCust: Customer = {
+              ...ec,
+              name: ic.name || ec.name,
+              phone: ic.phone || ec.phone,
+              address: ic.address || ec.address,
+              email: ic.email || ec.email,
+              contactPerson: ic.contactPerson || ec.contactPerson,
+              companyName: ic.companyName || ec.companyName,
+              taxCode: ic.taxCode || ec.taxCode,
+              notes: ic.notes ?? ec.notes,
+            };
+            if (JSON.stringify(updatedCust) !== JSON.stringify(ec)) {
+              touchedCusts.push(updatedCust);
+            }
+          } else {
+            touchedCusts.push(ic);
+          }
         }
-        return pulledOrders;
+        for (const tc of touchedCusts) {
+          await saveCustomer(tc);
+        }
+        if (touchedCusts.length > 0) {
+          setCustomers(getLocalCachedCustomers());
+        }
+
+        if (!silent) {
+          showToast(
+            `✓ Đã đồng bộ an toàn ${pulledOrders.length} đơn hàng & ${pulledCustomers.length} khách hàng từ Google Sheet!`
+          );
+        }
+        return mergedOrders;
       } else {
         if (!silent) {
           showToast('Bảng tính Google Sheet hiện chưa có dòng đơn hàng nào.');
@@ -387,30 +788,71 @@ export default function App() {
     }
   };
 
-  const handleSaveOrder = async (order: Order) => {
+  const handleSaveOrder = async (order: Order, initialPayment?: InitialOrderPaymentPayload) => {
     const now = new Date().toISOString();
     const orderWithTime = { ...order, updatedAt: now };
 
-    // 1. Save order locally & update React state immediately (0ms latency, closes modal instantly)
-    const updatedList = await saveOrder(orderWithTime);
+    // 1. Save order locally & update React state immediately
+    let updatedList = await saveOrder(orderWithTime);
+
+    // 2. If user recorded an actual immediate payment/deposit on creation, append immutable PaymentTransaction
+    if (initialPayment && initialPayment.amount > 0) {
+      const savedTarget = updatedList.find((o) => o.id === orderWithTime.id) || orderWithTime;
+      const res = await recordOrderPayment({
+        order: savedTarget,
+        amount: initialPayment.amount,
+        method: initialPayment.method,
+        paidAt: initialPayment.paidAt,
+        confirmedBy: operator.name,
+        role: operator.role,
+        note: initialPayment.note,
+      });
+      setPayments(res.payments);
+      setPaymentAllocations(res.allocations);
+      setCustomerAdvances(res.advances);
+      setDeliveries(res.deliveries);
+      updatedList = res.orders;
+    }
+
     setOrders(updatedList);
 
-    // Also sync customer & product into customers state immediately
-    const mergedCusts = extractCustomersFromOrders(updatedList, getLocalCachedCustomers());
-    batchReplaceCustomers(mergedCusts);
+    // Also sync newly created customer(s) without scanning all existing customer docs
+    const existingCusts = getLocalCachedCustomers();
+    const existingCustIds = new Set(existingCusts.map((c) => c.id));
+    const mergedCusts = extractCustomersFromOrders(updatedList, existingCusts);
+    const addedCusts = mergedCusts.filter((c) => !existingCustIds.has(c.id));
+    for (const nc of addedCusts) {
+      await saveCustomer(nc);
+    }
     setCustomers(mergedCusts);
 
-    showToast(`Đã lưu đơn hàng ${orderWithTime.id} thành công!`);
+    showToast(
+      initialPayment && initialPayment.amount > 0
+        ? `✓ Đã lưu đơn ${orderWithTime.id} và ghi nhận giao dịch thu tiền!`
+        : `Đã lưu đơn hàng ${orderWithTime.id} thành công!`
+    );
 
-    // 2. Google Sheet auto-sync (debounced in background)
-    triggerGoogleSheetAutoSync(updatedList);
+    // 3. Enqueue & Google Sheet auto-sync (debounced in background)
+    enqueueTwoWaySync('orders', orderWithTime.id, orderToEdit ? 'update' : 'create', {
+      orderId: orderWithTime.id,
+      customerCode: orderWithTime.customerCode,
+    });
+    if (initialPayment && initialPayment.amount > 0) {
+      enqueueTwoWaySync('payments', orderWithTime.id, 'create', { amount: initialPayment.amount });
+    }
+    triggerGoogleSheetAutoSync(updatedList, mergedCusts);
   };
 
-  const handleSaveBatchOrders = async (updatedBatch: Order[]) => {
+  const handleSaveBatchOrders = async (
+    updatedBatch: Order[],
+    paymentEntries?: Array<{ orderId: string } & InitialOrderPaymentPayload>
+  ) => {
     const now = new Date().toISOString();
-    const currentList = getLocalCachedOrders();
+    const currentList = [...getLocalCachedOrders()];
+    const touchedWithTime: Order[] = [];
     for (const ord of updatedBatch) {
       const orderWithTime = { ...ord, updatedAt: now };
+      touchedWithTime.push(orderWithTime);
       const idx = currentList.findIndex((o) => o.id === orderWithTime.id);
       if (idx >= 0) {
         currentList[idx] = orderWithTime;
@@ -418,24 +860,362 @@ export default function App() {
         currentList.unshift(orderWithTime);
       }
     }
-    const savedOrders = await batchReplaceOrders(currentList);
+    let savedOrders = await upsertOrdersToFirestore(touchedWithTime, currentList);
+
+    if (paymentEntries && paymentEntries.length > 0) {
+      const res = await recordBatchPayments(
+        paymentEntries.map((pe) => ({
+          ...pe,
+          confirmedBy: operator.name,
+          role: operator.role,
+        })),
+        savedOrders
+      );
+      setPayments(res.payments);
+      setPaymentAllocations(res.allocations);
+      setCustomerAdvances(res.advances);
+      setDeliveries(res.deliveries);
+      savedOrders = res.orders;
+    }
+
     setOrders(savedOrders);
 
-    const mergedCusts = extractCustomersFromOrders(savedOrders, getLocalCachedCustomers());
-    batchReplaceCustomers(mergedCusts);
+    const existingCusts = getLocalCachedCustomers();
+    const existingCustIds = new Set(existingCusts.map((c) => c.id));
+    const mergedCusts = extractCustomersFromOrders(savedOrders, existingCusts);
+    const addedCusts = mergedCusts.filter((c) => !existingCustIds.has(c.id));
+    for (const nc of addedCusts) {
+      await saveCustomer(nc);
+    }
     setCustomers(mergedCusts);
 
+    touchedWithTime.forEach((o) =>
+      enqueueTwoWaySync('orders', o.id, 'update', { orderId: o.id })
+    );
     showToast(`Đã lưu ${updatedBatch.length} đơn hàng thành công!`);
-    triggerGoogleSheetAutoSync(savedOrders);
+    triggerGoogleSheetAutoSync(savedOrders, mergedCusts);
+  };
+
+  const handleOpenPaymentModalForOrder = (order: Order) => {
+    setPaymentModalState({
+      isOpen: true,
+      order,
+      delivery: null,
+      customer: customers.find((c) => orderBelongsToCustomer(order, c)) || null,
+      unpaidOrders: [order],
+    });
+  };
+
+  const handleOpenPaymentModalForDelivery = (delivery: DeliveryRecord) => {
+    const matchingCustomer =
+      customers.find(
+        (c) =>
+          (delivery.customerCode && c.id === delivery.customerCode) ||
+          c.name.trim().toLowerCase() === delivery.customerName.trim().toLowerCase()
+      ) || null;
+    const relatedOrders = orders.filter(
+      (o) =>
+        delivery.orderIds.includes(o.id) ||
+        (matchingCustomer ? orderBelongsToCustomer(o, matchingCustomer) : false)
+    );
+    setPaymentModalState({
+      isOpen: true,
+      order: null,
+      delivery,
+      customer: matchingCustomer,
+      unpaidOrders: relatedOrders,
+    });
+  };
+
+  const handleOpenPaymentModalForCustomer = (
+    customer: Customer,
+    unpaidOrders: Order[],
+    specificOrder?: Order
+  ) => {
+    if (specificOrder) {
+      setPaymentModalState({
+        isOpen: true,
+        order: specificOrder,
+        delivery: null,
+        customer,
+        unpaidOrders: [specificOrder],
+      });
+    } else {
+      setPaymentModalState({
+        isOpen: true,
+        order: null,
+        delivery: null,
+        customer,
+        unpaidOrders,
+      });
+    }
+  };
+
+  const handleCreateDeliveryBatch = async (payload: {
+    deliveryDate: string;
+    driverName?: string;
+    confirmedBy: string;
+    note?: string;
+    allowOverDelivery?: boolean;
+    lines: CreateDeliveryLineInput[];
+  }): Promise<DeliveryRecord> => {
+    const res = await createDeliveryBatch({
+      ...payload,
+      ordersPool: orders,
+      deliveriesPool: deliveries,
+    });
+    setDeliveries(res.deliveries);
+    setOrders(res.allOrders);
+    setPaymentAllocations(res.allocations);
+    setCustomerAdvances(res.advances);
+    showToast(
+      res.delivery.paidAmount > 0
+        ? `✓ Đã lập phiếu giao hàng ${res.delivery.deliveryNumber} (${res.delivery.totalQty} SP — tự động cấn trừ ${res.delivery.paidAmount.toLocaleString('vi-VN')}đ tiền cọc)!`
+        : `✓ Đã lập phiếu giao hàng ${res.delivery.deliveryNumber} (${res.delivery.totalQty} SP — chưa thu tiền)!`
+    );
+    enqueueTwoWaySync('deliveries', res.delivery.id, 'create', {
+      deliveryNumber: res.delivery.deliveryNumber,
+      totalQty: res.delivery.totalQty,
+    });
+    triggerGoogleSheetAutoSync(res.allOrders);
+    return res.delivery;
+  };
+
+  const handleConfirmAllocatedPayment = async (payload: {
+    customerCode: string;
+    customerName: string;
+    customerType: 'Khách Sỉ' | 'Khách Lẻ';
+    receivedAmount: number;
+    method: PaymentMethod;
+    paidAt: string;
+    note: string;
+    allocationMode: 'FIFO' | 'MANUAL';
+    allocations: Array<{ deliveryId: string; allocatedAmount: number }>;
+    targetDepositOrderId?: string;
+  }) => {
+    const res = await recordAllocatedPayment({
+      ...payload,
+      confirmedBy: operator.name,
+      role: operator.role,
+      ordersPool: orders,
+      deliveriesPool: deliveries,
+    });
+    setPayments(res.payments);
+    setPaymentAllocations(res.allocations);
+    setCustomerAdvances(res.advances);
+    setDeliveries(res.deliveries);
+    setOrders(res.orders);
+
+    if (res.newAllocations.length > 0 && res.newAdvance) {
+      showToast(
+        `✓ Đã phân bổ ${res.newAllocations.length} phiếu giao & lưu khoản dư ${res.newAdvance.originalAmount.toLocaleString('vi-VN')}đ vào Trả trước!`
+      );
+    } else if (res.newAllocations.length > 0) {
+      showToast(
+        `✓ Đã ghi nhận thanh toán (${payload.allocationMode}) cho ${res.newAllocations.length} đợt giao hàng!`
+      );
+    } else {
+      showToast(
+        `✓ Đã ghi nhận khoản cọc / trả trước cho ${payload.customerName}!`
+      );
+    }
+    enqueueTwoWaySync('payments', res.payment?.id || payload.customerCode, 'create', {
+      amount: payload.receivedAmount,
+      allocationMode: payload.allocationMode,
+    });
+    triggerGoogleSheetAutoSync(res.orders);
+  };
+
+  const handleApplyCustomerAdvance = async (payload: {
+    advanceId: string;
+    allocations: Array<{ deliveryId: string; allocatedAmount: number }>;
+    appliedAt: string;
+    note: string;
+  }) => {
+    const res = await applyCustomerAdvanceToDeliveries({
+      ...payload,
+      confirmedBy: operator.name,
+      ordersPool: orders,
+      deliveriesPool: deliveries,
+      advancesPool: customerAdvances,
+    });
+    setCustomerAdvances(res.advances);
+    setPaymentAllocations(res.allocations);
+    setDeliveries(res.deliveries);
+    setOrders(res.orders);
+    showToast(
+      `✓ Đã cấn trừ tiền trả trước vào ${res.newAllocations.length} phiếu giao hàng!`
+    );
+    enqueueTwoWaySync('customer_advances', payload.advanceId, 'update', {
+      allocationsCount: res.newAllocations.length,
+    });
+    triggerGoogleSheetAutoSync(res.orders);
+  };
+
+  const handleRecordSinglePayment = async (payload: {
+    order: Order;
+    amount: number;
+    method: PaymentMethod;
+    paidAt: string;
+    note: string;
+  }) => {
+    const res = await recordOrderPayment({
+      order: payload.order,
+      amount: payload.amount,
+      method: payload.method,
+      paidAt: payload.paidAt,
+      confirmedBy: operator.name,
+      role: operator.role,
+      note: payload.note,
+    });
+    setPayments(res.payments);
+    setPaymentAllocations(res.allocations);
+    setCustomerAdvances(res.advances);
+    setDeliveries(res.deliveries);
+    setOrders(res.orders);
+    showToast(`✓ Đã xác nhận thu tiền cho đơn ${payload.order.id} (${payload.method})!`);
+    enqueueTwoWaySync('payments', payload.order.id, 'create', { amount: payload.amount });
+    triggerGoogleSheetAutoSync(res.orders);
+  };
+
+  const handleRecordMultiPayment = async (
+    entries: Array<{
+      orderId: string;
+      amount: number;
+      method: PaymentMethod;
+      paidAt: string;
+      note: string;
+    }>
+  ) => {
+    const res = await recordBatchPayments(
+      entries.map((e) => ({
+        ...e,
+        confirmedBy: operator.name,
+        role: operator.role,
+      })),
+      orders
+    );
+    setPayments(res.payments);
+    setPaymentAllocations(res.allocations);
+    setCustomerAdvances(res.advances);
+    setDeliveries(res.deliveries);
+    setOrders(res.orders);
+    showToast(`✓ Đã phân bổ thu công nợ thành công cho ${entries.length} đơn hàng!`);
+    enqueueTwoWaySync('payments', `MULTI-${Date.now()}`, 'create', { count: entries.length });
+    triggerGoogleSheetAutoSync(res.orders);
+  };
+
+  const handleQuickConfirmPaymentFromBill = (ordersToSettle: Order[]) => {
+    const unpaid = ordersToSettle.filter((o) => o.remainingDebt > 0 && o.inputStatus !== 'Đã hủy');
+    if (unpaid.length === 0) {
+      showToast('Các đơn hàng đã chọn đều đã thanh toán đủ.');
+      return;
+    }
+    setIsBillModalOpen(false);
+    if (unpaid.length === 1) {
+      handleOpenPaymentModalForOrder(unpaid[0]);
+    } else {
+      const cust = customers.find((c) => orderBelongsToCustomer(unpaid[0], c)) || {
+        id: unpaid[0].customerCode,
+        name: unpaid[0].customerName,
+        customerType: unpaid[0].customerType || 'Khách Sỉ',
+      };
+      setPaymentModalState({
+        isOpen: true,
+        order: null,
+        delivery: null,
+        customer: cust,
+        unpaidOrders: unpaid,
+      });
+    }
+  };
+
+  const handleCreateVatInvoice = async (input: CreateVatInvoiceInput) => {
+    const res = await createVatInvoice(input, vatInvoices);
+    setVatInvoices(res.invoices);
+    setOrders(res.orders);
+    showToast(`✓ Đã lập hóa đơn VAT #${res.invoice.invoiceNumber} (${res.invoice.orderIds.length} đơn)!`);
+    enqueueTwoWaySync('vat_invoices', res.invoice.id, 'create', {
+      invoiceNumber: res.invoice.invoiceNumber,
+    });
+    triggerGoogleSheetAutoSync(res.orders);
+  };
+
+  const handleCancelVatInvoice = async (invoiceId: string, reason: string) => {
+    const res = await cancelVatInvoice(invoiceId, operator.name, operator.role, reason);
+    setVatInvoices(res.invoices);
+    setOrders(res.orders);
+    showToast('✓ Đã hủy hóa đơn VAT và mở khóa trạng thái các đơn hàng liên quan!');
+    enqueueTwoWaySync('vat_invoices', invoiceId, 'update', { status: 'Đã hủy', reason });
+    triggerGoogleSheetAutoSync(res.orders);
+  };
+
+  const handleExportBackup = (): SystemBackupPayload => ({
+    exportedAt: new Date().toISOString(),
+    version: 4,
+    orders,
+    customers,
+    payments,
+    vatInvoices,
+    deliveries,
+    paymentAllocations,
+    customerAdvances,
+    salesReturns: salesReturns.length > 0 ? salesReturns : getLocalCachedSalesReturns(),
+    valueAdjustments:
+      valueAdjustments.length > 0 ? valueAdjustments : getLocalCachedValueAdjustments(),
+  });
+
+  const handleRestoreBackup = async (payload: SystemBackupPayload) => {
+    const restoredOrders = await batchReplaceOrders(payload.orders || []);
+    const restoredCustomers = await batchReplaceCustomers(payload.customers || []);
+    const restoredDeliveries = await batchReplaceDeliveries(payload.deliveries || []);
+    const restoredPayments = await batchReplacePayments(payload.payments || []);
+    const restoredAllocations = await batchReplacePaymentAllocations(
+      payload.paymentAllocations || []
+    );
+    const restoredAdvances = await batchReplaceCustomerAdvances(payload.customerAdvances || []);
+    const restoredVat = await batchReplaceVatInvoices(payload.vatInvoices || []);
+    const restoredReturns = await batchReplaceSalesReturns(payload.salesReturns || []);
+    const restoredAdjustments = await batchReplaceValueAdjustments(payload.valueAdjustments || []);
+
+    setOrders(restoredOrders);
+    setCustomers(restoredCustomers);
+    setDeliveries(restoredDeliveries);
+    setPayments(restoredPayments);
+    setPaymentAllocations(restoredAllocations);
+    setCustomerAdvances(restoredAdvances);
+    setVatInvoices(restoredVat);
+    setSalesReturns(restoredReturns);
+    setValueAdjustments(restoredAdjustments);
+    enqueueTwoWaySync('orders', 'RESTORE_BACKUP', 'update', { ordersCount: restoredOrders.length });
+    showToast(
+      `✓ Đã khôi phục bản sao lưu (${restoredOrders.length} đơn, ${restoredDeliveries.length} phiếu giao, ${restoredPayments.length} giao dịch)!`
+    );
+    triggerGoogleSheetAutoSync(restoredOrders, restoredCustomers);
   };
 
   const handleDeleteOrder = (orderId: string) => {
+    const target = orders.find((o) => o.id === orderId);
+    const hasActiveDeliveries = deliveries.some((d) => !d.isVoided && d.orderIds.includes(orderId));
+    const hasActivePayments = payments.some(
+      (p) =>
+        !p.isReversed &&
+        p.kind !== 'adjustment' &&
+        (p.orderId === orderId || (Array.isArray(p.orderIds) && p.orderIds.includes(orderId)))
+    );
+    if ((target?.deliveredQty || 0) > 0 || hasActiveDeliveries || hasActivePayments) {
+      showToast(
+        '⚠️ Đơn đã phát sinh giao hàng hoặc thu tiền. Vui lòng dùng nút "Hủy đơn đồng bộ" trong Chi tiết đơn để xử lý công nợ chính xác!'
+      );
+      return;
+    }
     setConfirmDialog({
       title: 'Xác nhận xóa đơn hàng',
       message: `Bạn có chắc chắn muốn xóa đơn hàng ${orderId} không? Đơn hàng sẽ được xóa trên ứng dụng và xóa đồng bộ trên Google Sheet.`,
       onConfirm: async () => {
         const remaining = await deleteOrder(orderId);
         setOrders(remaining);
+        enqueueTwoWaySync('orders', orderId, 'delete', { orderId });
         showToast(`Đã xóa đơn hàng ${orderId}!`);
 
         // Trigger Google Sheet auto sync with remaining orders
@@ -444,9 +1224,104 @@ export default function App() {
     });
   };
 
+  const handleCancelOrderSafely = async (payload: { orderId: string; reason: string }) => {
+    try {
+      const res = await cancelOrderSafely({
+        orderId: payload.orderId,
+        confirmedBy: operator.name,
+        role: operator.role,
+        reason: payload.reason,
+      });
+      const convertedAdvance = res.advances.find(
+        (a) => !customerAdvances.some((prev) => prev.id === a.id)
+      );
+      setOrders(res.orders);
+      setDeliveries(res.deliveries);
+      setCustomerAdvances(res.advances);
+      showToast(
+        convertedAdvance
+          ? `✓ Đã hủy đơn ${payload.orderId} đồng bộ & chuyển ${convertedAdvance.originalAmount.toLocaleString('vi-VN')}đ đã thu sang Khoản Trả Trước (${convertedAdvance.id})!`
+          : `✓ Đã hủy đơn hàng ${payload.orderId} và cập nhật công nợ đồng bộ!`
+      );
+      enqueueTwoWaySync('orders', payload.orderId, 'update', {
+        status: 'Đã hủy',
+        reason: payload.reason,
+      });
+      triggerGoogleSheetAutoSync(res.orders);
+    } catch (err: any) {
+      showToast(`⚠️ ${err?.message || 'Không thể hủy đơn hàng'}`);
+      throw err;
+    }
+  };
+
+  const handleRecordSalesReturn = async (payload: {
+    orderId: string;
+    orderItemId?: string;
+    returnQty: number;
+    reason: string;
+  }) => {
+    try {
+      const res = await recordSalesReturn({
+        orderId: payload.orderId,
+        confirmedBy: operator.name,
+        role: operator.role,
+        reason: payload.reason,
+        lines: [
+          {
+            orderItemId: payload.orderItemId,
+            returnQty: payload.returnQty,
+          },
+        ],
+      });
+      setOrders(res.orders);
+      setDeliveries(res.deliveries);
+      setCustomerAdvances(res.advances);
+      setSalesReturns(getLocalCachedSalesReturns());
+      enqueueTwoWaySync('sales_returns', res.returnRecord.id, 'create', {
+        orderId: payload.orderId,
+        returnQty: payload.returnQty,
+      });
+      showToast(
+        res.returnRecord.advanceCreatedAmount > 0
+          ? `✓ Đã ghi nhận trả ${payload.returnQty} SP đơn ${payload.orderId} & chuyển ${res.returnRecord.advanceCreatedAmount.toLocaleString('vi-VN')}đ thừa sang Trả trước!`
+          : `✓ Đã ghi nhận trả ${payload.returnQty} SP cho đơn ${payload.orderId} & khấu trừ công nợ tương ứng!`
+      );
+      triggerGoogleSheetAutoSync(res.orders);
+    } catch (err: any) {
+      showToast(`⚠️ ${err?.message || 'Không thể ghi nhận trả hàng'}`);
+      throw err;
+    }
+  };
+
+  const handleReversePayment = async (payload: { paymentId: string; reason: string }) => {
+    try {
+      const res = await reversePaymentTransaction({
+        paymentId: payload.paymentId,
+        reversedBy: operator.name,
+        role: operator.role,
+        reason: payload.reason,
+      });
+      setPayments(res.payments);
+      setPaymentAllocations(res.allocations);
+      setCustomerAdvances(res.advances);
+      setDeliveries(res.deliveries);
+      setOrders(res.orders);
+      enqueueTwoWaySync('payments', payload.paymentId, 'update', {
+        reversed: true,
+        reason: payload.reason,
+      });
+      showToast(`✓ Đã điều chỉnh hoàn tác giao dịch ${payload.paymentId} & cập nhật lại công nợ!`);
+      triggerGoogleSheetAutoSync(res.orders);
+    } catch (err: any) {
+      showToast(`⚠️ ${err?.message || 'Không thể điều chỉnh giao dịch'}`);
+      throw err;
+    }
+  };
+
   const handleToggleConfirm = async (orderId: string, isConfirmed: boolean) => {
     const updated = await toggleOrderConfirmation(orderId, isConfirmed);
     setOrders(updated);
+    enqueueTwoWaySync('orders', orderId, 'update', { isConfirmed });
     showToast(isConfirmed ? `✓ Đã chốt đơn hàng ${orderId}!` : `Đã bỏ chốt đơn hàng ${orderId}!`);
     triggerGoogleSheetAutoSync(updated);
   };
@@ -454,6 +1329,7 @@ export default function App() {
   const handleBatchUpdateStatus = async (batchName: string, status: Order['vatInvoiceStatus']) => {
     const updated = await batchUpdateVatStatus(batchName, status);
     setOrders(updated);
+    enqueueTwoWaySync('orders', `VAT_BATCH_${batchName}`, 'update', { vatInvoiceStatus: status });
     showToast(`Đã cập nhật trạng thái ${batchName} thành "${status}"!`);
     triggerGoogleSheetAutoSync(updated);
   };
@@ -461,14 +1337,27 @@ export default function App() {
   const handleResetData = () => {
     setConfirmDialog({
       title: 'Xóa toàn bộ dữ liệu (Làm mới)',
-      message: 'Bạn có chắc chắn muốn xóa toàn bộ dữ liệu (Đơn hàng, Khách hàng, Hợp đồng) trên App và xóa sạch dữ liệu trên cả 2 sheet Đơn Hàng & Khách Hàng của Google Sheet không? Thao tác này không thể hoàn tác.',
+      message: 'Bạn có chắc chắn muốn xóa toàn bộ dữ liệu (Đơn hàng, Khách hàng, Phiếu giao, Thanh toán, Hóa đơn VAT) trên App và xóa sạch dữ liệu trên cả 2 sheet Đơn Hàng & Khách Hàng của Google Sheet không? Thao tác này không thể hoàn tác.',
       onConfirm: async () => {
         setOrders([]);
         setCustomers([]);
-        setContracts([]);
+        setDeliveries([]);
+        setPayments([]);
+        setPaymentAllocations([]);
+        setCustomerAdvances([]);
+        setVatInvoices([]);
+        setSalesReturns([]);
+        setValueAdjustments([]);
         await resetToOriginalSeedData();
         await resetToOriginalSeedCustomers();
-        await resetToOriginalSeedContracts();
+        await clearAllDeliveries();
+        await clearAllPayments();
+        await clearAllPaymentAllocations();
+        await clearAllCustomerAdvances();
+        await clearAllVatInvoices();
+        await clearAllSalesReturns();
+        await clearAllValueAdjustments();
+        enqueueTwoWaySync('orders', 'RESET_ALL', 'delete', {});
         showToast('Đã xóa dữ liệu trên App và đang đồng bộ xóa sạch cả 2 sheet trên Google Sheet!');
         triggerGoogleSheetAutoSync([], []);
       },
@@ -476,10 +1365,14 @@ export default function App() {
   };
 
   const handleSaveQuotationAsOrder = async (quote: any) => {
-    // 1. Resolve or create Customer
+    // 1. Resolve or create Customer preserving real customerType
     const existingCust = customers.find(
       (c) => c.name.toLowerCase() === quote.customerName.toLowerCase()
     );
+    const resolvedType: 'Khách Sỉ' | 'Khách Lẻ' =
+      existingCust?.customerType ||
+      (String(quote.customerType || '').toLowerCase().includes('lẻ') ? 'Khách Lẻ' : 'Khách Sỉ');
+
     let customerCode = existingCust?.id;
     if (!customerCode) {
       customerCode = `KH${Date.now().toString().slice(-4)}`;
@@ -488,10 +1381,11 @@ export default function App() {
         name: quote.customerName,
         phone: quote.customerPhone,
         address: quote.customerAddress,
-        customerType: 'Khách Sỉ',
+        customerType: resolvedType,
         customProducts: [],
       };
       await saveCustomer(newCustomer);
+      enqueueTwoWaySync('customers', newCustomer.id, 'create', { name: newCustomer.name });
     }
 
     // 2. Determine sequential DN... IDs based on max existing numeric ID
@@ -507,6 +1401,7 @@ export default function App() {
 
     const now = new Date();
     const orderDate = now.toISOString().slice(0, 10);
+    const deadline = calculateDeadlineExcludingSundays(orderDate, 14) || orderDate;
     const vatRate = quote.vatRate ?? 0.08;
 
     const newOrders: Order[] = quote.items.map((item: any, idx: number) => {
@@ -514,16 +1409,12 @@ export default function App() {
       const orderId = `DN${newIdNum}`;
       const qty = Number(item.qty) || 1;
       const price = Number(item.unitPrice) || 0;
-      const estTotal = qty * price;
-      const vatAmt = Math.round(estTotal * vatRate);
-      const withVat = estTotal + vatAmt;
-      const deposit = Math.round(withVat * 0.5);
 
-      return {
+      return recalculateOrder({
         id: orderId,
         customerCode,
         customerName: quote.customerName,
-        customerType: 'Khách Sỉ',
+        customerType: resolvedType,
         productName: item.productName || 'Sản phẩm may',
         material: item.material || 'Vải chuẩn',
         color: item.color || 'Đen',
@@ -531,45 +1422,58 @@ export default function App() {
         orderQty: qty,
         deliveredQty: 0,
         unitPrice: price,
-        estimatedTotal: estTotal,
-        actualTotal: 0,
         vatRate,
-        vatAmount: vatAmt,
-        totalWithVat: withVat,
-        deposit,
-        remainingDebt: withVat - deposit,
+        paidAmount: 0,
+        deposit: 0,
         orderDate,
         startDate: orderDate,
         durationDays: 14,
-        deadline: orderDate,
+        deadline,
         vatBatch: 'Đợt 1',
         category: (item.productName || '').toLowerCase().includes('quần') ? 'Quần' : 'Áo',
         inputStatus: 'Đang SX',
-        autoStatus: 'Đang SX',
-        deadlineWarning: 'Đúng hạn',
         notes: item.notes || quote.notes || '',
         year: now.getFullYear(),
         month: now.getMonth() + 1,
         vatInvoiceStatus: 'Chờ xuất gộp',
         fabricSource: 'Vải Xưởng',
-      };
+      }) as Order;
     });
 
     await handleSaveBatchOrders(newOrders);
-    showToast(`✓ Đã tạo thành công ${newOrders.length} đơn hàng mới (${newOrders.map((o) => o.id).join(', ')}) từ Báo Giá!`);
+    showToast(`✓ Đã tạo ${newOrders.length} đơn hàng mới (${newOrders.map((o) => o.id).join(', ')}) ở trạng thái Chưa thanh toán từ Báo Giá!`);
   };
 
   const handleLoadSampleData = async () => {
     const freshOrders = await loadSampleOrders();
     await loadSampleCustomers();
-    await loadSampleContracts();
+    const seededDeliveries = await batchReplaceDeliveries(INITIAL_DEMO_DELIVERIES);
+    const seededPayments = await batchReplacePayments(INITIAL_DEMO_PAYMENTS);
+    const seededAllocations = await batchReplacePaymentAllocations(INITIAL_DEMO_ALLOCATIONS);
+    const seededAdvances = await batchReplaceCustomerAdvances(INITIAL_DEMO_ADVANCES);
+    const seededVatInvoices = await batchReplaceVatInvoices(INITIAL_DEMO_VAT_INVOICES);
     const freshCustomers = getLocalCachedCustomers();
-    const freshContracts = getLocalCachedContracts();
     setOrders(freshOrders);
     setCustomers(freshCustomers);
-    setContracts(freshContracts);
-    showToast('✓ Đã nạp 6 đơn hàng mẫu (DN1 - DN6) & 3 khách hàng mẫu thử nghiệm!');
-    triggerGoogleSheetAutoSync(freshOrders);
+    setDeliveries(seededDeliveries);
+    setPayments(seededPayments);
+    setPaymentAllocations(seededAllocations);
+    setCustomerAdvances(seededAdvances);
+    setVatInvoices(seededVatInvoices);
+    enqueueTwoWaySync('orders', 'LOAD_SAMPLE', 'create', { ordersCount: freshOrders.length });
+    showToast(
+      `✓ Đã nạp Demo đầy đủ: ${freshCustomers.length} khách, ${freshOrders.length} đơn, ${seededDeliveries.length} phiếu giao, ${seededPayments.length} GD & ${seededAdvances.length} khoản cọc trả trước!`
+    );
+    triggerGoogleSheetAutoSync(freshOrders, freshCustomers);
+  };
+
+  const handleRequestLoadDemoWithConfirm = () => {
+    setConfirmDialog({
+      title: 'Nạp Bộ Dữ Liệu Demo Test Đầy Đủ',
+      message:
+        'Hệ thống sẽ nạp 4 Khách hàng (2 Khách Sỉ + 2 Khách Lẻ), 8 mẫu sản phẩm có hình ảnh, 9 đơn hàng (DN1 - DN9, gồm đơn nhiều mặt hàng giao nhiều đợt), 5 phiếu giao hàng GH-, 8 giao dịch thanh toán + 6 phân bổ FIFO, 3 khoản cọc trả trước và 1 hóa đơn VAT mẫu. Dữ liệu hiện tại trên màn hình sẽ được thay bằng bộ Demo. Bạn có muốn tiếp tục?',
+      onConfirm: handleLoadSampleData,
+    });
   };
 
   const handleNavigateToOrders = (filterKey?: string, filterValue?: string) => {
@@ -595,6 +1499,7 @@ export default function App() {
   const handlePrintBatch = (batchName: string) => {
     setPrintBatchName(batchName);
     setPrintOrder(null);
+    setPrintDocType('vat-batch');
     setActiveTab('print-docs');
   };
 
@@ -607,29 +1512,43 @@ export default function App() {
 
   // Handlers for Customers
   const handleSaveCustomer = async (cust: Customer) => {
-    await saveCustomer(cust);
-    setCustomers(getLocalCachedCustomers());
+    const savedCusts = await saveCustomer(cust);
+    setCustomers(savedCusts);
+    enqueueTwoWaySync('customers', cust.id, 'update', { customerId: cust.id, name: cust.name });
 
-    // Also keep customerName synchronized on any existing orders belonging to this customerCode
+    // Also keep customerName & customerType synchronized on any existing orders belonging to this customerCode
     const currentOrders = getLocalCachedOrders();
-    const matchingOrders = currentOrders.filter((o) => o.customerCode === cust.id && o.customerName !== cust.name);
+    const matchingOrders = currentOrders.filter(
+      (o) =>
+        o.customerCode === cust.id &&
+        (o.customerName !== cust.name || (cust.customerType && o.customerType !== cust.customerType))
+    );
     if (matchingOrders.length > 0) {
       let latestOrders = currentOrders;
       const now = new Date().toISOString();
       for (const ord of matchingOrders) {
-        latestOrders = await saveOrder({ ...ord, customerName: cust.name, updatedAt: now });
+        latestOrders = await saveOrder({
+          ...ord,
+          customerName: cust.name,
+          customerType: cust.customerType || ord.customerType,
+          updatedAt: now,
+        });
+        enqueueTwoWaySync('orders', ord.id, 'update', { customerName: cust.name });
       }
       setOrders(latestOrders);
-      triggerGoogleSheetAutoSync(latestOrders);
+      showToast(`Đã lưu khách hàng ${cust.name}!`);
+      triggerGoogleSheetAutoSync(latestOrders, savedCusts);
+      return;
     }
 
     showToast(`Đã lưu khách hàng ${cust.name}!`);
-    triggerGoogleSheetAutoSync();
+    triggerGoogleSheetAutoSync(undefined, savedCusts);
   };
 
   const handleDeleteCustomer = async (customerId: string) => {
     const remaining = await deleteCustomer(customerId);
     setCustomers(remaining);
+    enqueueTwoWaySync('customers', customerId, 'delete', { customerId });
     showToast(`Đã xóa khách hàng ${customerId}!`);
     triggerGoogleSheetAutoSync(undefined, remaining);
   };
@@ -647,10 +1566,18 @@ export default function App() {
       {/* Sidebar Navigation (Desktop persistent + Mobile slide-over drawer) */}
       <Sidebar
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        setActiveTab={(tab) => {
+          if (tab === 'customers') setCustomersViewMode('customers');
+          setActiveTab(tab);
+        }}
         orders={orders}
         customersCount={customers.length}
-        contractsCount={contracts.length}
+        paymentsCount={payments.length}
+        pendingSyncCount={twoWayQueueCount}
+        onOpenCustomCatalog={() => {
+          setCustomersViewMode('catalog');
+          setActiveTab('customers');
+        }}
         onOpenQuickBill={() => handleOpenQuickBill()}
         onOpenSheetSync={() => setIsSheetSyncOpen(true)}
         onOpenQuotation={() => handleOpenQuotation()}
@@ -665,6 +1592,13 @@ export default function App() {
         <TopBar
           activeTab={activeTab}
           orders={orders}
+          operator={operator}
+          pendingOfflineCount={pendingOfflineCount}
+          onChangeOperator={(session) => {
+            const saved = saveOperatorSession(session);
+            setOperator(saved);
+            showToast(`Đã chuyển phiên thao tác: ${saved.name}`);
+          }}
           onOpenCreateModal={handleOpenCreateModal}
           onOpenBulkOrderModal={() => setIsBulkOrderOpen(true)}
           onOpenQuickBill={() => handleOpenQuickBill()}
@@ -681,7 +1615,11 @@ export default function App() {
           onClose={() => setIsMaintenanceOpen(false)}
           onLoadSampleData={handleLoadSampleData}
           onResetData={handleResetData}
+          canResetSystem={true}
+          canExportBackup={true}
           ordersCount={orders.length}
+          onExportBackup={handleExportBackup}
+          onRestoreBackup={handleRestoreBackup}
         />
 
         {/* Quotation Builder Modal */}
@@ -704,23 +1642,46 @@ export default function App() {
           {activeTab === 'dashboard' && (
             <DashboardView
               orders={orders}
+              paymentsCount={payments.length}
+              customersCount={customers.length}
+              deliveriesCount={deliveries.filter((d) => !d.isVoided).length}
+              unpaidDeliveriesCount={deliveries.filter((d) => !d.isVoided && d.remainingDebt > 0).length}
+              openAdvancesCount={
+                customerAdvances.filter((a) => a.status === 'Còn dư' && a.remainingAmount > 0).length
+              }
+              vatInvoicesCount={vatInvoices.length}
               onSelectOrder={handleEditOrder}
               onNavigateToOrders={handleNavigateToOrders}
               onNavigateToTab={(tab) => setActiveTab(tab)}
+              onOpenCustomCatalog={() => {
+                setCustomersViewMode('catalog');
+                setActiveTab('customers');
+              }}
+              onOpenPartialDelivery={() => setIsPartialDeliveryOpen(true)}
+              onLoadDemoData={handleRequestLoadDemoWithConfirm}
             />
           )}
 
           {activeTab === 'orders' && (
             <OrdersTableView
               orders={orders}
+              customers={customers}
+              payments={payments}
+              deliveries={deliveries}
+              canDeleteOrder={true}
+              canCancelOrder={true}
+              canRecordReturn={true}
               onEditOrder={handleEditOrder}
               onDeleteOrder={handleDeleteOrder}
+              onCancelOrderSafely={handleCancelOrderSafely}
+              onRecordSalesReturn={handleRecordSalesReturn}
               onToggleConfirm={handleToggleConfirm}
               onPrintOrder={handlePrintOrder}
               onPrintQuotation={handlePrintQuotation}
               onOpenBill={(o) => handleOpenQuickBill(o)}
+              onOpenPaymentModal={handleOpenPaymentModalForOrder}
+              onOpenPaymentForDelivery={handleOpenPaymentModalForDelivery}
               onCreateNew={handleOpenCreateModal}
-              onOpenCreateContract={handleOpenCreateContract}
               initialFilter={initialTableFilter}
             />
           )}
@@ -728,6 +1689,7 @@ export default function App() {
           {activeTab === 'production' && (
             <ProductionKanbanView
               orders={orders}
+              canOverDeliver={true}
               onSaveOrder={handleSaveOrder}
               onEditOrder={handleEditOrder}
               onOpenQuickBill={(o) => handleOpenQuickBill(o)}
@@ -736,6 +1698,9 @@ export default function App() {
                 setIsPartialDeliveryOpen(true);
               }}
               onNavigateToTab={(tab) => setActiveTab(tab)}
+              onRecordPayment={handleRecordSinglePayment}
+              onOpenPaymentModal={handleOpenPaymentModalForOrder}
+              onCreateDeliveryBatch={handleCreateDeliveryBatch}
             />
           )}
 
@@ -743,33 +1708,49 @@ export default function App() {
             <CustomersView
               customers={customers}
               orders={orders}
+              payments={payments}
+              canDeleteCustomer={true}
+              initialViewMode={customersViewMode}
               onSaveCustomer={handleSaveCustomer}
               onDeleteCustomer={handleDeleteCustomer}
               onNavigateToCustomerOrders={(custName) => handleNavigateToOrders('customerName', custName)}
               onOpenCustomerBill={(custName) => handleOpenQuickBill(undefined, custName)}
+              onOpenPaymentModal={handleOpenPaymentModalForCustomer}
               onCreateOrderForCustomer={(cust, prod) => {
                 handleOpenCreateModal(cust.id, prod?.name);
               }}
-              onOpenCreateContract={handleOpenCreateContract}
             />
           )}
 
-          {activeTab === 'contracts' && (
-            <ContractsView
-              contracts={contracts}
+          {activeTab === 'payments-history' && (
+            <PaymentHistoryView
+              payments={payments}
+              deliveries={deliveries}
+              paymentAllocations={paymentAllocations}
+              customerAdvances={customerAdvances}
               orders={orders}
               customers={customers}
-              onCreateContract={(custCode, initialOrders) => handleOpenCreateContract(custCode, initialOrders)}
-              onEditContract={handleEditContract}
-              onDeleteContract={handleDeleteContract}
+              canAdjustPayment={true}
+              onReversePayment={handleReversePayment}
+              onOpenPaymentForOrder={handleOpenPaymentModalForOrder}
+              onOpenPaymentForDelivery={handleOpenPaymentModalForDelivery}
+              onOpenPaymentForCustomer={handleOpenPaymentModalForCustomer}
+              onSelectOrder={handleEditOrder}
+              onLoadDemoData={handleRequestLoadDemoWithConfirm}
             />
           )}
 
           {activeTab === 'vat-batches' && (
             <VatBatchView
               orders={orders}
+              customers={customers}
+              vatInvoices={vatInvoices}
+              operator={operator}
+              canCancelVatInvoice={true}
               onBatchUpdateStatus={handleBatchUpdateStatus}
               onPrintBatch={handlePrintBatch}
+              onCreateVatInvoice={handleCreateVatInvoice}
+              onCancelVatInvoice={handleCancelVatInvoice}
             />
           )}
 
@@ -781,6 +1762,45 @@ export default function App() {
               initialDocType={printDocType}
               onBackToOrders={() => setActiveTab('orders')}
               onOpenQuotationEditor={(order) => handleOpenQuotation(order)}
+            />
+          )}
+
+          {activeTab === 'sync-manager' && (
+            <SyncManagementView
+              orders={orders}
+              customers={customers}
+              deliveries={deliveries}
+              payments={payments}
+              paymentAllocations={paymentAllocations}
+              customerAdvances={customerAdvances}
+              salesReturns={salesReturns}
+              valueAdjustments={valueAdjustments}
+              vatInvoices={vatInvoices}
+              isOnline={isOnline}
+              onOrdersUpdated={async (ords) => {
+                const prevMap = new Map(orders.map((o) => [o.id, o]));
+                const touched = ords.filter(
+                  (o) => JSON.stringify(prevMap.get(o.id)) !== JSON.stringify(o)
+                );
+                if (touched.length > 0) {
+                  const saved = await upsertOrdersToFirestore(touched, ords);
+                  setOrders(saved);
+                } else {
+                  setOrders(ords);
+                }
+              }}
+              onCustomersUpdated={async (custs) => {
+                const prevMap = new Map(customers.map((c) => [c.id, c]));
+                const touched = custs.filter(
+                  (c) => JSON.stringify(prevMap.get(c.id)) !== JSON.stringify(c)
+                );
+                setCustomers(custs);
+                for (const tc of touched) {
+                  await saveCustomer(tc);
+                }
+              }}
+              showToast={showToast}
+              operatorName={operator?.name || 'Nhân viên xưởng'}
             />
           )}
         </main>
@@ -839,18 +1859,6 @@ export default function App() {
           </button>
 
           <button
-            onClick={() => setActiveTab('contracts')}
-            className={`flex flex-col items-center justify-center py-1 px-2.5 rounded-xl text-[10px] font-medium transition-all ${
-              activeTab === 'contracts'
-                ? 'text-blue-600 font-bold bg-blue-50/80'
-                : 'text-slate-500 hover:text-slate-900 active:scale-95'
-            }`}
-          >
-            <FileText className="w-4 h-4 mb-0.5" />
-            <span>Hợp đồng</span>
-          </button>
-
-          <button
             onClick={() => setIsMobileMenuOpen(true)}
             className="flex flex-col items-center justify-center py-1 px-2.5 rounded-xl text-[10px] font-medium text-slate-500 hover:text-slate-900 active:scale-95 transition-all"
           >
@@ -870,10 +1878,16 @@ export default function App() {
         }}
         onSave={handleSaveOrder}
         orderToEdit={orderToEdit}
+        operatorRole={operator.role}
         existingOrdersCount={orders.length}
         customers={customers}
         orders={orders}
+        onSaveCustomer={handleSaveCustomer}
         onSaveCustomerProduct={handleSaveCustomerProduct}
+        onOpenPaymentModal={(ord) => {
+          setIsModalOpen(false);
+          handleOpenPaymentModalForOrder(ord);
+        }}
         initialCustomerCode={createOrderCustomerCode}
         initialProductName={createOrderProductName}
         onSyncFromSheet={handleSyncFromSheet}
@@ -886,14 +1900,33 @@ export default function App() {
         orders={orders}
         initialSelectedOrder={billOrder}
         customerName={billCustomerName}
+        onQuickConfirmPayment={handleQuickConfirmPaymentFromBill}
       />
 
-      {/* Partial Delivery Modal for Wholesale Multi-item Orders */}
+      {/* Payment Confirmation & Delivery-Level FIFO/Manual Allocation Modal */}
+      <PaymentModal
+        isOpen={paymentModalState.isOpen}
+        onClose={() => setPaymentModalState({ isOpen: false })}
+        order={paymentModalState.order}
+        delivery={paymentModalState.delivery}
+        customer={paymentModalState.customer}
+        unpaidOrders={paymentModalState.unpaidOrders}
+        deliveries={deliveries}
+        customerAdvances={customerAdvances}
+        operator={operator}
+        existingPayments={payments}
+        onConfirmAllocatedPayment={handleConfirmAllocatedPayment}
+        onApplyCustomerAdvance={handleApplyCustomerAdvance}
+      />
+
+      {/* Partial Delivery Modal for Multi-item & Multi-batch Orders */}
       <PartialDeliveryModal
         isOpen={isPartialDeliveryOpen}
         onClose={() => setIsPartialDeliveryOpen(false)}
         orders={orders}
-        onUpdateOrderQty={handleSaveBatchOrders}
+        deliveries={deliveries}
+        operator={operator}
+        onCreateDeliveryBatch={handleCreateDeliveryBatch}
         initialCustomerName={partialDeliveryCustomer}
       />
 
@@ -907,19 +1940,6 @@ export default function App() {
         onSyncFromSheet={handleSyncFromSheet}
       />
 
-      {/* Official Legal Contract Modal */}
-      <ContractModal
-        isOpen={isContractModalOpen}
-        onClose={() => setIsContractModalOpen(false)}
-        onSaveContract={handleSaveContract}
-        contractToEdit={contractToEdit}
-        orders={orders}
-        customers={customers}
-        initialCustomerCode={prefillContractData?.customerName}
-        initialSelectedOrders={prefillContractData?.initialOrders}
-        initialTemplate={prefillContractData?.initialTemplate}
-      />
-
       {/* Google Sheets Live 2-Way Sync Modal */}
       {isSheetSyncOpen && (
         <GoogleSheetsSyncModal
@@ -927,18 +1947,38 @@ export default function App() {
           onClose={() => setIsSheetSyncOpen(false)}
           orders={orders}
           customers={customers}
+          deliveries={deliveries}
+          payments={payments}
+          paymentAllocations={paymentAllocations}
+          customerAdvances={customerAdvances}
+          salesReturns={salesReturns}
+          valueAdjustments={valueAdjustments}
+          vatInvoices={vatInvoices}
+          operatorName={operator?.name || 'Nhân viên xưởng'}
           onOrdersUpdated={async (newOrders) => {
-            const savedOrders = await batchReplaceOrders(newOrders);
-            setOrders(savedOrders);
-            const mergedCusts = extractCustomersFromOrders(savedOrders, getLocalCachedCustomers());
-            const savedCusts = await batchReplaceCustomers(mergedCusts);
-            setCustomers(savedCusts);
+            const prevMap = new Map(orders.map((o) => [o.id, o]));
+            const touched = newOrders.filter(
+              (o) => JSON.stringify(prevMap.get(o.id)) !== JSON.stringify(o)
+            );
+            if (touched.length > 0) {
+              const saved = await upsertOrdersToFirestore(touched, newOrders);
+              setOrders(saved);
+            } else {
+              setOrders(newOrders);
+            }
           }}
           onCustomersUpdated={async (newCustomers) => {
-            const savedCusts = await batchReplaceCustomers(newCustomers);
-            setCustomers(savedCusts);
+            const prevMap = new Map(customers.map((c) => [c.id, c]));
+            const touched = newCustomers.filter(
+              (c) => JSON.stringify(prevMap.get(c.id)) !== JSON.stringify(c)
+            );
+            setCustomers(newCustomers);
+            for (const tc of touched) {
+              await saveCustomer(tc);
+            }
           }}
           onShowToast={showToast}
+          onOpenSyncManager={() => setActiveTab('sync-manager')}
         />
       )}
 

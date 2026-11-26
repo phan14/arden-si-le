@@ -1,6 +1,6 @@
 import { Customer, CustomerProduct, Order } from '../types/order';
 
-function normalizeCode(code?: string): string {
+export function normalizeCustomerCode(code?: string): string {
   if (!code) return '';
   const clean = code.trim().toUpperCase();
   const match = clean.match(/^([A-Z]+)0*(\d+)$/);
@@ -10,72 +10,123 @@ function normalizeCode(code?: string): string {
   return clean;
 }
 
+export function generateCustomerProductCode(customerId: string, existingProducts: CustomerProduct[] = []): string {
+  const cleanCust = (customerId || 'KH').replace(/[^A-Za-z0-9]/g, '').toUpperCase() || 'KH';
+  let maxSeq = 0;
+  existingProducts.forEach((p) => {
+    const code = p.productCode || '';
+    const m = code.match(/(\d+)$/);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > maxSeq) maxSeq = n;
+    }
+  });
+  const nextSeq = Math.max(maxSeq + 1, existingProducts.length + 1);
+  return `SP-${cleanCust}-${String(nextSeq).padStart(2, '0')}`;
+}
+
+export function orderBelongsToCustomer(order: Order, customer: Customer): boolean {
+  const targetNormCode = normalizeCustomerCode(customer.id);
+  const targetName = (customer.name || '').trim().toLowerCase();
+  const oNormCode = normalizeCustomerCode(order.customerCode);
+  const oName = (order.customerName || '').trim().toLowerCase();
+
+  if (targetNormCode && oNormCode) {
+    return targetNormCode === oNormCode;
+  }
+  return Boolean(targetName && oName && targetName === oName);
+}
+
 /**
- * Returns distinct customer-specific products aggregated from:
- * 1. Explicitly saved products in customer.customProducts
- * 2. Order history of this customer in the orders database (including Google Sheet rows)
+ * Returns distinct customer-scoped products aggregated strictly for THIS customer:
+ * 1. Explicitly saved products in customer.customProducts (preserving images, productCode, specs, sizeTable, notes)
+ * 2. Order history belonging strictly to THIS customer
  */
 export function getCustomerProducts(
   customer: Customer | undefined,
   allOrders: Order[] = []
 ): CustomerProduct[] {
+  if (!customer) return [];
   const productMap = new Map<string, CustomerProduct>();
+  const codeToKey = new Map<string, string>();
 
-  // 1. Add explicitly saved products in customer profile
-  if (customer?.customProducts && Array.isArray(customer.customProducts)) {
-    customer.customProducts.forEach((p) => {
+  // 1. Add explicitly saved products in customer profile first (source of truth for images, specs, productCode)
+  if (Array.isArray(customer.customProducts)) {
+    customer.customProducts.forEach((p, idx) => {
       if (!p?.name) return;
-      const key = p.name.trim().toLowerCase();
-      productMap.set(key, { ...p });
+      const nameKey = p.name.trim().toLowerCase();
+      const assignedCode =
+        p.productCode?.trim() ||
+        `SP-${(customer.id || 'KH').replace(/[^A-Za-z0-9]/g, '').toUpperCase()}-${String(idx + 1).padStart(2, '0')}`;
+      const normalizedItem: CustomerProduct = {
+        ...p,
+        id: p.id || `prod_${customer.id}_${assignedCode}`,
+        productCode: assignedCode,
+        customerId: customer.id,
+        orderCount: 0,
+      };
+      const mapKey = `${assignedCode.toUpperCase()}::${nameKey}`;
+      productMap.set(mapKey, normalizedItem);
+      codeToKey.set(assignedCode.toUpperCase(), mapKey);
+      codeToKey.set(`NAME:${nameKey}`, mapKey);
     });
   }
 
-  // 2. Extract products from order history of this customer
-  if (customer) {
-    const targetNormCode = normalizeCode(customer.id);
-    const targetName = (customer.name || '').trim().toLowerCase();
+  // 2. Enrich from order history belonging STRICTLY to this customer
+  const custOrders = allOrders.filter((o) => orderBelongsToCustomer(o, customer));
 
-    const custOrders = allOrders.filter((o) => {
-      const oNormCode = normalizeCode(o.customerCode);
-      const oName = (o.customerName || '').trim().toLowerCase();
-      return (
-        (targetNormCode && oNormCode && targetNormCode === oNormCode) ||
-        (targetName && oName && targetName === oName)
-      );
-    });
+  custOrders.forEach((o) => {
+    if (!o.productName) return;
+    const nameKey = o.productName.trim().toLowerCase();
+    const oCode = o.productCode?.trim().toUpperCase();
 
-    custOrders.forEach((o) => {
-      if (!o.productName) return;
-      const key = o.productName.trim().toLowerCase();
-      const existing = productMap.get(key);
+    const matchedKey =
+      (oCode && codeToKey.get(oCode)) ||
+      codeToKey.get(`NAME:${nameKey}`);
 
-      if (existing) {
-        existing.orderCount = (existing.orderCount || 0) + 1;
-        if (o.unitPrice && o.unitPrice > 0) existing.unitPrice = Number(o.unitPrice);
-        if (o.material) existing.material = o.material;
-        if (o.category) existing.category = o.category;
-        if (o.color) existing.defaultColor = o.color;
-        if (o.size) existing.defaultSize = o.size;
-        if (o.newPrice) existing.newPrice = o.newPrice;
-        if (!existing.lastOrderedDate || (o.orderDate && o.orderDate > existing.lastOrderedDate)) {
-          existing.lastOrderedDate = o.orderDate;
-        }
-      } else {
-        productMap.set(key, {
-          id: `prod_${customer.id}_${key.replace(/\s+/g, '_')}`,
-          name: o.productName.trim(),
-          category: o.category || 'Áo',
-          material: o.material || 'KATE',
-          unitPrice: Number(o.unitPrice) || 0,
-          newPrice: o.newPrice || '',
-          defaultColor: o.color || '',
-          defaultSize: o.size || '',
-          orderCount: 1,
-          lastOrderedDate: o.orderDate,
-        });
+    const existing = matchedKey ? productMap.get(matchedKey) : undefined;
+
+    if (existing) {
+      existing.orderCount = (existing.orderCount || 0) + 1;
+      if (!existing.imageUrl && o.productImage) existing.imageUrl = o.productImage;
+      if ((!existing.unitPrice || existing.unitPrice <= 0) && o.unitPrice > 0) {
+        existing.unitPrice = Number(o.unitPrice);
       }
-    });
-  }
+      if (!existing.material && o.material) existing.material = o.material;
+      if (!existing.category && o.category) existing.category = o.category;
+      if (!existing.defaultColor && o.color) existing.defaultColor = o.color;
+      if (!existing.defaultSize && o.size) existing.defaultSize = o.size;
+      if (!existing.lastOrderedDate || (o.orderDate && o.orderDate > existing.lastOrderedDate)) {
+        existing.lastOrderedDate = o.orderDate;
+        if (o.unitPrice > 0) existing.unitPrice = Number(o.unitPrice);
+      }
+    } else {
+      const nextCode =
+        o.productCode?.trim() ||
+        generateCustomerProductCode(customer.id, Array.from(productMap.values()));
+      const newMapKey = `${nextCode.toUpperCase()}::${nameKey}`;
+      const created: CustomerProduct = {
+        id: `prod_${customer.id}_${nextCode}`,
+        productCode: nextCode,
+        customerId: customer.id,
+        name: o.productName.trim(),
+        category: o.category || 'Áo',
+        material: o.material || 'KATE',
+        unitPrice: Number(o.unitPrice) || 0,
+        newPrice: o.newPrice || '',
+        defaultColor: o.color || '',
+        defaultSize: o.size || '',
+        fabricSource: o.fabricSource,
+        imageUrl: o.productImage,
+        images: o.productImage ? [o.productImage] : [],
+        orderCount: 1,
+        lastOrderedDate: o.orderDate,
+      };
+      productMap.set(newMapKey, created);
+      codeToKey.set(nextCode.toUpperCase(), newMapKey);
+      codeToKey.set(`NAME:${nameKey}`, newMapKey);
+    }
+  });
 
   const result = Array.from(productMap.values());
   result.sort((a, b) => (b.orderCount || 0) - (a.orderCount || 0));
@@ -83,14 +134,32 @@ export function getCustomerProducts(
 }
 
 /**
- * Get distinct products across the entire factory / Google Sheet
+ * Resolve product thumbnail for an order from either order.productImage or matching customer's catalog
+ */
+export function resolveOrderProductImage(order: Order, customers: Customer[]): string | undefined {
+  if (order.productImage) return order.productImage;
+  const cust = customers.find((c) => orderBelongsToCustomer(order, c));
+  if (!cust?.customProducts) return undefined;
+
+  const pCode = order.productCode?.trim().toUpperCase();
+  const pName = order.productName?.trim().toLowerCase();
+  const match = cust.customProducts.find(
+    (p) =>
+      (pCode && p.productCode?.trim().toUpperCase() === pCode) ||
+      p.name.trim().toLowerCase() === pName
+  );
+  return match?.imageUrl || match?.images?.[0];
+}
+
+/**
+ * Get distinct products across factory orders (only for explicit template copying, never auto-mixed into customer selector)
  */
 export function getAllFactoryProducts(orders: Order[]): CustomerProduct[] {
   const productMap = new Map<string, CustomerProduct>();
 
   orders.forEach((o) => {
     if (!o.productName) return;
-    const key = o.productName.trim().toLowerCase();
+    const key = `${(o.customerCode || 'ALL').toUpperCase()}::${o.productName.trim().toLowerCase()}`;
     const existing = productMap.get(key);
     if (existing) {
       existing.orderCount = (existing.orderCount || 0) + 1;
@@ -99,9 +168,12 @@ export function getAllFactoryProducts(orders: Order[]): CustomerProduct[] {
       if (o.category) existing.category = o.category;
       if (o.color) existing.defaultColor = o.color;
       if (o.size) existing.defaultSize = o.size;
+      if (!existing.imageUrl && o.productImage) existing.imageUrl = o.productImage;
     } else {
       productMap.set(key, {
-        id: `prod_all_${key.replace(/\s+/g, '_')}`,
+        id: `prod_tpl_${key.replace(/\s+/g, '_')}`,
+        productCode: o.productCode,
+        customerId: o.customerCode,
         name: o.productName.trim(),
         category: o.category || 'Áo',
         material: o.material || 'KATE',
@@ -109,6 +181,7 @@ export function getAllFactoryProducts(orders: Order[]): CustomerProduct[] {
         newPrice: o.newPrice || '',
         defaultColor: o.color || '',
         defaultSize: o.size || '',
+        imageUrl: o.productImage,
         orderCount: 1,
         lastOrderedDate: o.orderDate,
       });
@@ -121,7 +194,8 @@ export function getAllFactoryProducts(orders: Order[]): CustomerProduct[] {
 }
 
 /**
- * Automatically extract & merge customers from Google Sheet orders with existing customer list
+ * Automatically extract & merge customers from orders with existing customer list,
+ * strictly preserving existing product photos, specs, taxCode, credit terms, and customerType.
  */
 export function extractCustomersFromOrders(
   orders: Order[] = [],
@@ -134,7 +208,7 @@ export function extractCustomersFromOrders(
   existingCustomers.forEach((c) => {
     const clone: Customer = { ...c };
     resultList.push(clone);
-    if (c.id) mapByNormCode.set(normalizeCode(c.id), clone);
+    if (c.id) mapByNormCode.set(normalizeCustomerCode(c.id), clone);
     if (c.name) mapByName.set(c.name.trim().toLowerCase(), clone);
   });
 
@@ -143,10 +217,12 @@ export function extractCustomersFromOrders(
     const rawName = (o.customerName || '').trim();
     if (!rawCode && !rawName) return;
 
-    const normCode = normalizeCode(rawCode);
+    const normCode = normalizeCustomerCode(rawCode);
     const lowerName = rawName.toLowerCase();
 
-    let matched = (normCode ? mapByNormCode.get(normCode) : undefined) || (lowerName ? mapByName.get(lowerName) : undefined);
+    let matched =
+      (normCode ? mapByNormCode.get(normCode) : undefined) ||
+      (lowerName ? mapByName.get(lowerName) : undefined);
 
     if (!matched) {
       const newId = rawCode || `KH${String(resultList.length + 1).padStart(2, '0')}`;
@@ -162,7 +238,7 @@ export function extractCustomersFromOrders(
       };
       resultList.push(matched);
       if (normCode) mapByNormCode.set(normCode, matched);
-      mapByNormCode.set(normalizeCode(newId), matched);
+      mapByNormCode.set(normalizeCustomerCode(newId), matched);
       if (lowerName) mapByName.set(lowerName, matched);
     } else {
       if (!matched.name && rawName) matched.name = rawName;
@@ -172,7 +248,6 @@ export function extractCustomersFromOrders(
     }
   });
 
-  // Enrich customProducts for every customer from the orders list
   return resultList.map((cust) => ({
     ...cust,
     customProducts: getCustomerProducts(cust, orders),
@@ -180,7 +255,7 @@ export function extractCustomersFromOrders(
 }
 
 /**
- * Extract distinct materials, categories, colors, sizes, and unit prices from Google Sheet orders
+ * Extract distinct materials, categories, colors, sizes, and unit prices from orders
  */
 export function getSheetDistinctMetadata(orders: Order[] = []) {
   const materialsSet = new Set<string>(['JEAN', 'KATE', 'OXY FORD', 'TÂY', 'KAKI', 'LINEN', 'THUN']);
@@ -197,7 +272,6 @@ export function getSheetDistinctMetadata(orders: Order[] = []) {
     if (o.unitPrice && Number(o.unitPrice) > 0) pricesSet.add(Number(o.unitPrice));
   });
 
-  // Add standard defaults if sheet has few colors/sizes/prices
   ['Đen', 'Trắng, Xanh nhạt', 'Đen, Xám chuột', 'Xanh đậm wash', 'Xanh phối ghi', 'Be sữa, Cam đất', 'Xanh navy, Trắng sọc'].forEach((c) => colorsSet.add(c));
   ['S, M, L', 'M, L, XL, XXL', '1, 2, 3', '28, 29, 30, 31', 'S, M', 'M, L'].forEach((s) => sizesSet.add(s));
   [150000, 160000, 175000, 185000, 195000, 220000, 240000].forEach((p) => pricesSet.add(p));

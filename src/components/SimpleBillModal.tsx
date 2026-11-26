@@ -17,6 +17,7 @@ import {
   ListFilter,
   FileCheck2,
   FileDown,
+  Banknote,
 } from 'lucide-react';
 import { Order } from '../types/order';
 import { formatVND, formatNumber } from '../utils/orderCalculations';
@@ -27,6 +28,7 @@ import {
   subscribeBankInfo,
 } from '../services/googleSheetsService';
 import { WORKSHOP_INFO } from '../data/workshopInfo';
+import { PaginationBar, paginateItems } from './PaginationBar';
 
 interface SimpleBillModalProps {
   isOpen: boolean;
@@ -34,6 +36,7 @@ interface SimpleBillModalProps {
   orders: Order[];
   initialSelectedOrder?: Order | null;
   customerName?: string;
+  onQuickConfirmPayment?: (ordersToSettle: Order[]) => void;
 }
 
 const POPULAR_BANKS = [
@@ -62,6 +65,7 @@ export const SimpleBillModal: React.FC<SimpleBillModalProps> = ({
   orders,
   initialSelectedOrder,
   customerName,
+  onQuickConfirmPayment,
 }) => {
   const billRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -93,6 +97,12 @@ export const SimpleBillModal: React.FC<SimpleBillModalProps> = ({
   const [isCapturingImage, setIsCapturingImage] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [toastMessage, setToastMessage] = useState<string>('');
+  const [ordersPage, setOrdersPage] = useState(1);
+  const [ordersPageSize, setOrdersPageSize] = useState<number>(10);
+
+  React.useEffect(() => {
+    setOrdersPage(1);
+  }, [filterCustomer, searchQuery]);
 
   // Subscribe to cloud real-time bank settings
   React.useEffect(() => {
@@ -190,8 +200,12 @@ export const SimpleBillModal: React.FC<SimpleBillModalProps> = ({
       totalQty += qty;
       const amount = o.actualTotal > 0 ? o.actualTotal : o.estimatedTotal;
       subtotal += amount;
-      totalVat += o.vatAmount || 0;
-      deposit += o.deposit || 0;
+      const orderVat =
+        o.deliveredQty > 0
+          ? o.vatAmount || 0
+          : Math.round(amount * (o.vatRate ?? 0.08));
+      totalVat += orderVat;
+      deposit += Number(o.paidAmount ?? o.deposit ?? 0);
     });
 
     const vatAmount = includeVat ? totalVat : 0;
@@ -646,58 +660,74 @@ Xưởng May Thời Trang Thiên Ân xin chân thành cảm ơn Quý khách!`;
                 )}
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto p-2 bg-white rounded-xl border border-slate-300 shadow-inner">
-                {availableOrdersForSelection.length === 0 ? (
-                  <p className="col-span-2 text-[11px] text-slate-400 italic py-4 text-center">
-                    Không tìm thấy đơn hàng nào phù hợp với từ khóa hoặc bộ lọc khách hàng.
-                  </p>
-                ) : (
-                  availableOrdersForSelection.map((o) => {
-                    const isChecked = selectedOrderIds.includes(o.id);
-                    const qty = o.deliveredQty > 0 ? o.deliveredQty : o.orderQty;
-                    const total = o.actualTotal > 0 ? o.actualTotal : o.estimatedTotal;
+              <div className="bg-white rounded-xl border border-slate-300 shadow-inner overflow-hidden">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-56 overflow-y-auto p-2">
+                  {availableOrdersForSelection.length === 0 ? (
+                    <p className="col-span-2 text-[11px] text-slate-400 italic py-4 text-center">
+                      Không tìm thấy đơn hàng nào phù hợp với từ khóa hoặc bộ lọc khách hàng.
+                    </p>
+                  ) : (
+                    paginateItems(availableOrdersForSelection, ordersPage, ordersPageSize).pagedItems.map((o) => {
+                      const isChecked = selectedOrderIds.includes(o.id);
+                      const qty = o.deliveredQty > 0 ? o.deliveredQty : o.orderQty;
+                      const total = o.actualTotal > 0 ? o.actualTotal : o.estimatedTotal;
 
-                    return (
-                      <label
-                        key={o.id}
-                        className={`flex items-start gap-2.5 p-2 rounded-xl border text-xs cursor-pointer transition-all select-none ${
-                          isChecked
-                            ? 'bg-blue-50/90 border-blue-500 shadow-2xs ring-2 ring-blue-500/20'
-                            : 'bg-slate-50/60 border-slate-200 hover:bg-slate-100 hover:border-slate-300'
-                        }`}
-                      >
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={() => {
-                            if (isChecked) {
-                              setSelectedOrderIds(selectedOrderIds.filter((id) => id !== o.id));
-                            } else {
-                              setSelectedOrderIds([...selectedOrderIds, o.id]);
-                            }
-                          }}
-                          className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 cursor-pointer w-4 h-4"
-                        />
-                        <div className="flex-1 min-w-0">
-                          <div className="flex items-center justify-between gap-1">
-                            <span className="font-mono font-bold text-blue-700 text-[11px] bg-blue-100/90 px-1.5 py-0.2 rounded border border-blue-200">
-                              {o.id}
-                            </span>
-                            <span className="font-mono font-bold text-slate-900 text-[11px]">
-                              {formatVND(total)}
-                            </span>
+                      return (
+                        <label
+                          key={o.id}
+                          className={`flex items-start gap-2.5 p-2 rounded-xl border text-xs cursor-pointer transition-all select-none ${
+                            isChecked
+                              ? 'bg-blue-50/90 border-blue-500 shadow-2xs ring-2 ring-blue-500/20'
+                              : 'bg-slate-50/60 border-slate-200 hover:bg-slate-100 hover:border-slate-300'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={() => {
+                              if (isChecked) {
+                                setSelectedOrderIds(selectedOrderIds.filter((id) => id !== o.id));
+                              } else {
+                                setSelectedOrderIds([...selectedOrderIds, o.id]);
+                              }
+                            }}
+                            className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500 shrink-0 cursor-pointer w-4 h-4"
+                          />
+                          <div className="flex-1 min-w-0">
+                            <div className="flex items-center justify-between gap-1">
+                              <span className="font-mono font-bold text-blue-700 text-[11px] bg-blue-100/90 px-1.5 py-0.2 rounded border border-blue-200">
+                                {o.id}
+                              </span>
+                              <span className="font-mono font-bold text-slate-900 text-[11px]">
+                                {formatVND(total)}
+                              </span>
+                            </div>
+                            <p className="font-bold text-slate-800 text-[11px] truncate mt-0.5">
+                              {o.productName}
+                            </p>
+                            <div className="flex items-center justify-between text-[10px] text-slate-500 mt-0.5">
+                              <span className="truncate max-w-[110px] font-semibold text-slate-700">{o.customerName}</span>
+                              <span>SL: {formatNumber(qty)} cái</span>
+                            </div>
                           </div>
-                          <p className="font-bold text-slate-800 text-[11px] truncate mt-0.5">
-                            {o.productName}
-                          </p>
-                          <div className="flex items-center justify-between text-[10px] text-slate-500 mt-0.5">
-                            <span className="truncate max-w-[110px] font-semibold text-slate-700">{o.customerName}</span>
-                            <span>SL: {formatNumber(qty)} cái</span>
-                          </div>
-                        </div>
-                      </label>
-                    );
-                  })
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+                {availableOrdersForSelection.length > 10 && (
+                  <PaginationBar
+                    compact
+                    totalItems={availableOrdersForSelection.length}
+                    currentPage={paginateItems(availableOrdersForSelection, ordersPage, ordersPageSize).validPage}
+                    pageSize={ordersPageSize}
+                    onPageChange={setOrdersPage}
+                    onPageSizeChange={(size) => {
+                      setOrdersPageSize(size);
+                      setOrdersPage(1);
+                    }}
+                    itemLabel="đơn hàng"
+                  />
                 )}
               </div>
             </div>
@@ -928,7 +958,7 @@ Xưởng May Thời Trang Thiên Ân xin chân thành cảm ơn Quý khách!`;
                     {billSummary.deposit > 0 && (
                       <tr className="text-xs text-slate-600">
                         <td colSpan={2} className="py-0.5 font-medium">
-                          Đã thanh toán tiền cọc các đơn:
+                          Đã thanh toán trước đó:
                         </td>
                         <td colSpan={3} className="py-0.5 text-right font-mono font-semibold text-emerald-700 pr-2">
                           - {formatVND(billSummary.deposit)}
@@ -1014,6 +1044,19 @@ Xưởng May Thời Trang Thiên Ân xin chân thành cảm ơn Quý khách!`;
           </div>
 
           <div className="flex items-center gap-2">
+            {onQuickConfirmPayment && billSummary.amountToPay > 0 && selectedOrders.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const unpaidList = selectedOrders.filter((o) => (o.remainingDebt || 0) > 0);
+                  onQuickConfirmPayment(unpaidList.length > 0 ? unpaidList : selectedOrders);
+                }}
+                className="flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-colors shadow-sm cursor-pointer"
+              >
+                <Banknote className="w-3.5 h-3.5" />
+                <span>Xác nhận thu tiền ({formatVND(billSummary.amountToPay)})</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={onClose}

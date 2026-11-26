@@ -6,20 +6,24 @@ import {
   CloudOff,
   Receipt,
   FileSpreadsheet,
-  Zap,
   Menu,
   MoreVertical,
   Scissors,
   Truck,
   Layers,
-  FileText
+  FileText,
+  UserCheck,
+  ChevronDown,
 } from 'lucide-react';
-import { ActiveTab, Order } from '../types/order';
+import { ActiveTab, OperatorSession, Order } from '../types/order';
 import { exportOrdersToExcel } from '../utils/orderCalculations';
 
 interface TopBarProps {
   activeTab: ActiveTab;
   orders: Order[];
+  operator?: OperatorSession;
+  pendingOfflineCount?: number;
+  onChangeOperator?: (session: OperatorSession) => void;
   onOpenCreateModal: () => void;
   onOpenBulkOrderModal: () => void;
   onOpenQuickBill: () => void;
@@ -33,6 +37,9 @@ interface TopBarProps {
 export const TopBar: React.FC<TopBarProps> = ({
   activeTab,
   orders,
+  operator,
+  pendingOfflineCount = 0,
+  onChangeOperator,
   onOpenCreateModal,
   onOpenBulkOrderModal,
   onOpenQuickBill,
@@ -43,39 +50,51 @@ export const TopBar: React.FC<TopBarProps> = ({
   isOnline,
 }) => {
   const [showMobileActions, setShowMobileActions] = useState(false);
+  const [showDesktopTools, setShowDesktopTools] = useState(false);
+  const [showOperatorPopover, setShowOperatorPopover] = useState(false);
+  const [draftOpName, setDraftOpName] = useState(operator?.name || 'Nhân viên xưởng');
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const desktopToolsRef = useRef<HTMLDivElement>(null);
+  const opPopoverRef = useRef<HTMLDivElement>(null);
 
-  // Close dropdown on outside click
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setShowMobileActions(false);
       }
+      if (desktopToolsRef.current && !desktopToolsRef.current.contains(event.target as Node)) {
+        setShowDesktopTools(false);
+      }
+      if (opPopoverRef.current && !opPopoverRef.current.contains(event.target as Node)) {
+        setShowOperatorPopover(false);
+      }
     };
-    if (showMobileActions) {
+    if (showMobileActions || showDesktopTools || showOperatorPopover) {
       document.addEventListener('mousedown', handleClickOutside);
     }
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
     };
-  }, [showMobileActions]);
+  }, [showMobileActions, showDesktopTools, showOperatorPopover]);
 
   const getBreadcrumbTitle = () => {
     switch (activeTab) {
       case 'dashboard':
-        return 'Tổng quan & KPI';
+        return 'Tổng Quan & Sơ Đồ Quy Trình';
       case 'orders':
         return 'Sổ Quản Lý Đơn Hàng';
       case 'production':
         return 'Tiến Độ Chuyền May & Công Đoạn';
       case 'customers':
-        return 'Khách Hàng & Đối Tác';
-      case 'contracts':
-        return 'Quản Lý Hợp Đồng Sản Xuất';
+        return 'Khách Hàng & Kho Mẫu SP Riêng';
+      case 'payments-history':
+        return 'Thu Tiền, Đợt Giao (GH-) & Công Nợ';
       case 'vat-batches':
-        return 'Đợt Xuất Gộp VAT';
+        return 'Đợt Xuất Gộp Hóa Đơn VAT';
       case 'print-docs':
         return 'Chứng Từ & In Phiếu';
+      case 'sync-manager':
+        return 'Quản Lý Đồng Bộ Google Sheets (Hai Chiều)';
       default:
         return 'Quản lý đơn hàng';
     }
@@ -100,14 +119,13 @@ export const TopBar: React.FC<TopBarProps> = ({
           </button>
         )}
 
-        {/* Brand Icon for mobile when sidebar is hidden */}
         <div className="lg:hidden w-7 h-7 rounded-md bg-blue-600 flex items-center justify-center text-white shrink-0">
           <Scissors className="w-3.5 h-3.5" />
         </div>
 
         <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
           <span className="text-[11px] font-semibold text-slate-400 uppercase tracking-wider hidden sm:inline">
-            Hệ thống
+            ARDEN
           </span>
           <span className="text-slate-300 hidden sm:inline">/</span>
           <h2 className="text-xs sm:text-sm font-bold text-slate-900 truncate">
@@ -116,18 +134,26 @@ export const TopBar: React.FC<TopBarProps> = ({
         </div>
       </div>
 
-      {/* Zone 2: Sync Status & Total Count (Hidden on small mobile screens) */}
-      <div className="hidden md:flex items-center gap-3 text-xs text-slate-500 whitespace-nowrap shrink-0">
+      {/* Zone 2: Sync Status & Operator Switcher */}
+      <div className="hidden xl:flex items-center gap-3 text-xs text-slate-500 whitespace-nowrap shrink-0">
         <div className="flex items-center gap-1.5">
           {isOnline ? (
             <>
               <CloudCheck className="w-4 h-4 text-emerald-600" />
-              <span className="text-emerald-700 font-medium">Đám mây online</span>
+              <span className="text-emerald-700 font-medium">
+                {pendingOfflineCount > 0
+                  ? `Đám mây online (đang đồng bộ ${pendingOfflineCount})`
+                  : 'Đám mây online'}
+              </span>
             </>
           ) : (
             <>
               <CloudOff className="w-4 h-4 text-amber-600" />
-              <span className="text-amber-700 font-medium">Lưu trữ cục bộ</span>
+              <span className="text-amber-700 font-medium">
+                {pendingOfflineCount > 0
+                  ? `Mất mạng — chờ đồng bộ (${pendingOfflineCount})`
+                  : 'Lưu cục bộ (mất mạng)'}
+              </span>
             </>
           )}
         </div>
@@ -135,23 +161,134 @@ export const TopBar: React.FC<TopBarProps> = ({
         <span>
           <strong className="font-mono tabular-nums text-slate-800">{orders.length}</strong> đơn
         </span>
+
+        {operator && onChangeOperator && (
+          <>
+            <span className="text-slate-300">|</span>
+            <div className="relative" ref={opPopoverRef}>
+              <button
+                type="button"
+                onClick={() => {
+                  setDraftOpName(operator.name);
+                  setShowOperatorPopover((v) => !v);
+                }}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-800 font-semibold transition-colors cursor-pointer"
+                title="Đổi tên nhân sự ghi nhận thao tác"
+              >
+                <UserCheck className="w-3.5 h-3.5 text-blue-600" />
+                <span className="max-w-[120px] truncate">{operator.name}</span>
+              </button>
+
+              {showOperatorPopover && (
+                <div className="absolute right-0 top-full mt-2 w-64 bg-white rounded-xl shadow-xl border border-slate-200 p-3.5 z-50 space-y-2.5 text-xs">
+                  <div className="font-bold text-slate-900 border-b border-slate-100 pb-2">
+                    Nhân sự ghi nhận thao tác
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                      Tên người thao tác
+                    </label>
+                    <input
+                      type="text"
+                      value={draftOpName}
+                      onChange={(e) => setDraftOpName(e.target.value)}
+                      className="w-full px-2.5 py-1.5 border border-slate-300 rounded-lg text-xs"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChangeOperator({ name: draftOpName, role: operator.role });
+                      setShowOperatorPopover(false);
+                    }}
+                    className="w-full py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg font-bold cursor-pointer"
+                  >
+                    Cập nhật tên nhân sự
+                  </button>
+                </div>
+              )}
+            </div>
+          </>
+        )}
       </div>
 
-      {/* Zone 3: Actions - Responsive with Desktop full buttons & Mobile dropdown */}
+      {/* Zone 3: Clean Action Groups */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-        {/* Desktop / Tablet Full Actions (>= 768px) */}
+        {/* Desktop Grouped Utilities */}
         <div className="hidden md:flex items-center gap-2">
-          <button
-            onClick={onOpenQuotation}
-            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-blue-50 border border-blue-300 rounded-lg hover:bg-blue-100 transition-colors shadow-2xs"
-          >
-            <FileText className="w-3.5 h-3.5 text-blue-600" />
-            <span className="hidden xl:inline">Báo Giá Mới</span>
-          </button>
+          {/* Utilities Dropdown (Báo giá, Xuất Bill, Xuất Excel) */}
+          <div className="relative" ref={desktopToolsRef}>
+            <button
+              type="button"
+              onClick={() => setShowDesktopTools((v) => !v)}
+              className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-300 rounded-lg hover:bg-slate-100 transition-colors cursor-pointer"
+            >
+              <Receipt className="w-3.5 h-3.5 text-blue-600" />
+              <span>Báo giá / Bill / Excel</span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+            </button>
+
+            {showDesktopTools && (
+              <div className="absolute right-0 top-full mt-1.5 w-60 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-50 text-xs animate-in fade-in zoom-in-95 duration-100">
+                <div className="px-3 py-1.5 text-[10px] font-bold text-slate-400 uppercase tracking-wider border-b border-slate-100">
+                  Chứng từ & Tiện ích nhanh
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDesktopTools(false);
+                    onOpenQuotation();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 text-slate-700 hover:bg-blue-50 hover:text-blue-700 font-semibold text-left transition-colors cursor-pointer"
+                >
+                  <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                  <div>
+                    <div>Lập Bảng Báo Giá Mới</div>
+                    <div className="text-[10px] font-normal text-slate-400">
+                      Báo giá sỉ/lẻ & chuyển thành đơn hàng
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDesktopTools(false);
+                    onOpenQuickBill();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 text-slate-700 hover:bg-blue-50 hover:text-blue-700 font-semibold text-left transition-colors cursor-pointer"
+                >
+                  <Receipt className="w-4 h-4 text-indigo-600 shrink-0" />
+                  <div>
+                    <div>Xuất Bill Thanh Toán (Zalo)</div>
+                    <div className="text-[10px] font-normal text-slate-400">
+                      Gửi bảng kê công nợ nhanh cho khách
+                    </div>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDesktopTools(false);
+                    handleExport();
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3 py-2.5 text-slate-700 hover:bg-slate-50 font-semibold text-left transition-colors border-t border-slate-100 cursor-pointer"
+                >
+                  <Download className="w-4 h-4 text-slate-500 shrink-0" />
+                  <div>
+                    <div>Xuất Danh Sách Excel (.xlsx)</div>
+                    <div className="text-[10px] font-normal text-slate-400">
+                      Tải về toàn bộ sổ đơn hàng hiện tại
+                    </div>
+                  </div>
+                </button>
+              </div>
+            )}
+          </div>
+
           <button
             onClick={onOpenSheetSync}
             title="Đồng bộ 2 chiều dữ liệu đơn hàng với Google Sheet gốc"
-            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 transition-colors shadow-2xs"
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 transition-colors shadow-2xs cursor-pointer"
           >
             <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
             <span>GG Sheet</span>
@@ -159,29 +296,11 @@ export const TopBar: React.FC<TopBarProps> = ({
 
           <button
             onClick={onOpenPartialDelivery}
-            title="Quản lý giao hàng từng đợt (lấy vài cái mỗi mẫu)"
-            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 transition-colors shadow-2xs"
+            title="Lập phiếu giao hàng nhiều lần (GH-) cho 1 hoặc nhiều mặt hàng"
+            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-bold text-indigo-900 bg-indigo-50 border border-indigo-300 rounded-lg hover:bg-indigo-100 transition-colors shadow-2xs cursor-pointer"
           >
-            <Truck className="w-3.5 h-3.5 text-emerald-600" />
-            <span>Giao Đợt Lẻ</span>
-          </button>
-
-          <button
-            onClick={onOpenQuickBill}
-            title="Xuất bill thanh toán nhanh gửi khách hàng"
-            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg hover:bg-blue-100 transition-colors"
-          >
-            <Receipt className="w-3.5 h-3.5 text-blue-600" />
-            <span>Xuất Bill</span>
-          </button>
-
-          <button
-            onClick={handleExport}
-            title="Tải về file Excel chứa đầy đủ đơn hàng"
-            className="flex items-center gap-1.5 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 transition-colors"
-          >
-            <Download className="w-3.5 h-3.5 text-slate-500" />
-            <span className="hidden lg:inline">Xuất Excel</span>
+            <Truck className="w-3.5 h-3.5 text-indigo-600" />
+            <span>Giao Nhiều Lần</span>
           </button>
         </div>
 
@@ -205,20 +324,30 @@ export const TopBar: React.FC<TopBarProps> = ({
                   setShowMobileActions(false);
                   onOpenPartialDelivery();
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 font-medium text-left transition-colors"
+                className="w-full flex items-center gap-2 px-3 py-2 text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 font-medium text-left transition-colors"
               >
-                <Truck className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>Giao Đợt Lẻ (Từng phần)</span>
+                <Truck className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>Giao Nhiều Lần (Phiếu GH-)</span>
               </button>
               <button
                 onClick={() => {
                   setShowMobileActions(false);
                   onOpenBulkOrderModal();
                 }}
-                className="w-full flex items-center gap-2 px-3 py-2 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 font-medium text-left transition-colors font-bold"
+                className="w-full flex items-center gap-2 px-3 py-2 text-slate-700 hover:bg-emerald-50 hover:text-emerald-700 text-left transition-colors font-bold"
               >
                 <Layers className="w-4 h-4 text-emerald-600 shrink-0" />
-                <span>📋 Nhập Bảng Đơn Hàng Nhiều Mẫu</span>
+                <span>Đơn Nhiều Mẫu / Bảng Sỉ</span>
+              </button>
+              <button
+                onClick={() => {
+                  setShowMobileActions(false);
+                  onOpenQuotation();
+                }}
+                className="w-full flex items-center gap-2 px-3 py-2 text-slate-700 hover:bg-blue-50 hover:text-blue-700 font-medium text-left transition-colors"
+              >
+                <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+                <span>Lập Báo Giá Mới</span>
               </button>
               <button
                 onClick={() => {
@@ -250,33 +379,27 @@ export const TopBar: React.FC<TopBarProps> = ({
                 <Download className="w-4 h-4 text-slate-500 shrink-0" />
                 <span>Tải Excel danh sách đơn</span>
               </button>
-              <div className="px-3 py-2 text-[10px] text-slate-400 border-t border-slate-100 mt-1 flex items-center gap-1.5">
-                <span className={`w-2 h-2 rounded-full ${isOnline ? 'bg-emerald-500' : 'bg-amber-500'}`} />
-                <span>{isOnline ? 'Online Firestore' : 'Cục bộ offline'}</span>
-              </div>
             </div>
           )}
         </div>
 
-        {/* Action Button 1: "📋 Bảng Nhiều Mẫu" */}
+        {/* Primary Order Creation Actions */}
         <button
           onClick={onOpenBulkOrderModal}
-          title="Nhập bảng đơn hàng hàng loạt gồm nhiều mẫu sản phẩm cho 1 khách sỉ"
-          className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs font-bold text-emerald-900 bg-emerald-100 border border-emerald-300 hover:bg-emerald-200/80 rounded-lg transition-all shadow-2xs"
+          title="Tạo đơn gồm nhiều mặt hàng (VD: Áo + Set bộ + Quần) hoặc nhập hàng loạt"
+          className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3 py-1.5 sm:py-2 text-xs font-bold text-emerald-900 bg-emerald-100 border border-emerald-300 hover:bg-emerald-200/80 rounded-lg transition-all shadow-2xs cursor-pointer"
         >
           <Layers className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-          <span className="inline">Bảng</span>
+          <span className="inline">Đơn</span>
           <span className="hidden sm:inline">Nhiều Mẫu</span>
         </button>
 
-        {/* Action Button 2: "+ Thêm đơn lẻ" */}
         <button
           onClick={onOpenCreateModal}
-          className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 active:scale-98 transition-all shadow-xs"
+          className="flex items-center gap-1 sm:gap-1.5 px-2.5 sm:px-3.5 py-1.5 sm:py-2 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700 active:scale-98 transition-all shadow-xs cursor-pointer"
         >
           <Plus className="w-3.5 h-3.5 shrink-0" />
           <span className="inline">Thêm đơn</span>
-          <span className="hidden sm:inline">lẻ</span>
         </button>
       </div>
     </header>

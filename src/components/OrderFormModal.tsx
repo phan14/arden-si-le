@@ -9,27 +9,31 @@ import {
   CheckCircle2,
   Package,
   Layers,
-  ArrowRight,
   Info,
   Coins,
   Clock,
   Receipt,
-  FileText,
-  Check,
-  RotateCcw,
-  Tag,
-  DollarSign,
   AlertCircle,
   RefreshCw,
-  FileSpreadsheet,
+  Image as ImageIcon,
+  Upload,
+  ZoomIn,
+  Banknote,
+  CreditCard,
+  Copy,
 } from 'lucide-react';
-import { Order, Customer, CustomerProduct, ProductionStage } from '../types/order';
+import {
+  Order,
+  Customer,
+  CustomerProduct,
+  ProductionStage,
+  PaymentMethod,
+  UserRole,
+} from '../types/order';
 import {
   calculateDeadlineExcludingSundays,
   formatVND,
-  parseAdjustedUnitPrice,
   formatWithCommas,
-  parseNumberWithCommas,
   numberToVietnameseWords,
   recalculateOrder,
   getOrderProductionStage,
@@ -39,20 +43,49 @@ import {
   getAllFactoryProducts,
   extractCustomersFromOrders,
   getSheetDistinctMetadata,
+  generateCustomerProductCode,
 } from '../utils/customerProductUtils';
+import { compressImageFile } from '../utils/imageCompress';
+
+export interface InitialOrderPaymentPayload {
+  amount: number;
+  method: PaymentMethod;
+  paidAt: string;
+  note?: string;
+}
 
 interface OrderFormModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (order: Order) => Promise<void>;
+  onSave: (order: Order, initialPayment?: InitialOrderPaymentPayload) => Promise<void>;
   orderToEdit?: Order | null;
+  operatorRole?: UserRole;
   existingOrdersCount: number;
   customers: Customer[];
   orders: Order[];
+  onSaveCustomer?: (customer: Customer) => Promise<void>;
   onSaveCustomerProduct?: (customerId: string, product: CustomerProduct) => Promise<void>;
+  onOpenPaymentModal?: (order: Order) => void;
   onSyncFromSheet?: (silent?: boolean) => Promise<Order[] | null>;
   initialCustomerCode?: string;
   initialProductName?: string;
+}
+
+function getLocalDatetimeNow(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  const hh = String(now.getHours()).padStart(2, '0');
+  const mm = String(now.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${d}T${hh}:${mm}`;
+}
+
+function addDaysISO(dateStr: string, days: number): string {
+  const d = new Date(dateStr || new Date().toISOString().slice(0, 10));
+  if (isNaN(d.getTime())) return new Date().toISOString().slice(0, 10);
+  d.setDate(d.getDate() + days);
+  return d.toISOString().slice(0, 10);
 }
 
 export const OrderFormModal: React.FC<OrderFormModalProps> = ({
@@ -60,10 +93,12 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
   onClose,
   onSave,
   orderToEdit,
-  existingOrdersCount,
+  operatorRole = 'ADMIN',
   customers = [],
   orders = [],
+  onSaveCustomer,
   onSaveCustomerProduct,
+  onOpenPaymentModal,
   onSyncFromSheet,
   initialCustomerCode,
   initialProductName,
@@ -71,13 +106,11 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
   const isEditing = Boolean(orderToEdit);
   const [isSyncingSheet, setIsSyncingSheet] = useState(false);
 
-  // Merge customers from Customer Directory + all distinct Customers present in Google Sheet orders
   const effectiveCustomers = useMemo(() => {
     return extractCustomersFromOrders(orders, customers);
   }, [orders, customers]);
 
-  // All distinct products & metadata across the Google Sheet
-  const allSheetProducts = useMemo(() => {
+  const allFactoryTemplates = useMemo(() => {
     return getAllFactoryProducts(orders);
   }, [orders]);
 
@@ -87,71 +120,70 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
 
   // Customer Mode: 'existing' | 'new'
   const [customerMode, setCustomerMode] = useState<'existing' | 'new'>('existing');
+  const [newCustPhone, setNewCustPhone] = useState('');
+  const [newCustAddress, setNewCustAddress] = useState('');
+  const [newCustTaxCode, setNewCustTaxCode] = useState('');
+
   const [saveProductToCustomer, setSaveProductToCustomer] = useState(false);
   const [selectedProductFeedback, setSelectedProductFeedback] = useState<string | null>(null);
+  const [showCopyFactoryTemplates, setShowCopyFactoryTemplates] = useState(false);
+  const [zoomedImageUrl, setZoomedImageUrl] = useState<string | null>(null);
+
+  // Payment choice at order creation
+  const [paymentChoice, setPaymentChoice] = useState<'unpaid' | 'partial' | 'full'>('unpaid');
+  const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('Chuyển khoản');
+  const [paymentPaidAt, setPaymentPaidAt] = useState<string>(getLocalDatetimeNow());
+  const [paymentNoteInput, setPaymentNoteInput] = useState<string>('');
 
   // Inline add custom product to customer
   const [showAddProductInline, setShowAddProductInline] = useState(false);
   const [inlineProd, setInlineProd] = useState<{
+    productCode: string;
     name: string;
     category: string;
     material: string;
     unitPrice: number;
     defaultColor: string;
     defaultSize: string;
+    specs: string;
+    imageUrl: string;
   }>({
+    productCode: '',
     name: '',
     category: 'Áo',
     material: 'KATE',
     unitPrice: 150000,
     defaultColor: 'Đen',
-    defaultSize: '1,2',
+    defaultSize: 'S, M, L',
+    specs: '',
+    imageUrl: '',
   });
   const [isSavingInlineProd, setIsSavingInlineProd] = useState(false);
 
-  // Dynamic computation of existing and upcoming batches
   const { availableBatches, latestBatch, quickBatches } = useMemo(() => {
     const set = new Set<string>();
     orders.forEach((o) => {
-      if (o.vatBatch && o.vatBatch.trim()) {
-        set.add(o.vatBatch.trim());
-      }
+      if (o.vatBatch && o.vatBatch.trim()) set.add(o.vatBatch.trim());
     });
-
     let maxNum = 7;
     set.forEach((b) => {
-      const match = b.match(/\d+/);
-      if (match) {
-        const num = parseInt(match[0], 10);
+      const m = b.match(/\d+/);
+      if (m) {
+        const num = parseInt(m[0], 10);
         if (!isNaN(num) && num > maxNum) maxNum = num;
       }
     });
-
-    // Provide options up to max + 5
-    for (let i = 1; i <= Math.max(maxNum + 4, 12); i++) {
-      set.add(`Đợt ${i}`);
-    }
-
+    for (let i = 1; i <= Math.max(maxNum + 4, 12); i++) set.add(`Đợt ${i}`);
     const sorted = Array.from(set).sort((a, b) => {
       const numA = parseInt(a.replace(/\D/g, ''), 10) || 0;
       const numB = parseInt(b.replace(/\D/g, ''), 10) || 0;
       return numA - numB;
     });
-
-    // Pick top recent and upcoming for quick pills
     const quick: string[] = [];
-    for (let i = Math.max(1, maxNum - 2); i <= maxNum + 3; i++) {
-      quick.push(`Đợt ${i}`);
-    }
-
-    return {
-      availableBatches: sorted,
-      latestBatch: `Đợt ${maxNum}`,
-      quickBatches: quick,
-    };
+    for (let i = Math.max(1, maxNum - 2); i <= maxNum + 3; i++) quick.push(`Đợt ${i}`);
+    return { availableBatches: sorted, latestBatch: `Đợt ${maxNum}`, quickBatches: quick };
   }, [orders]);
 
-  // Compute highest numeric ID in order list to avoid ID collisions
   const nextOrderId = useMemo(() => {
     let maxNum = 0;
     orders.forEach((o) => {
@@ -161,22 +193,25 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     return `DN${maxNum + 1}`;
   }, [orders]);
 
-  // Form State
   const [formData, setFormData] = useState<Partial<Order>>({
     id: nextOrderId,
     customerCode: customers[0]?.id || '',
     customerName: customers[0]?.name || '',
+    customerType: 'Khách Sỉ',
     orderDate: new Date().toISOString().slice(0, 10),
     startDate: new Date().toISOString().slice(0, 10),
     durationDays: 14,
     deadline: '',
+    dueDate: '',
     isConfirmed: false,
+    productCode: '',
     productName: '',
+    productImage: '',
     vatBatch: 'Đợt 1',
-    material: 'JEAN',
-    category: 'Quần',
+    material: 'KATE',
+    category: 'Áo',
     color: 'Đen',
-    size: '1,2',
+    size: 'S, M, L',
     orderQty: 100,
     deliveredQty: 0,
     unitPrice: 160000,
@@ -186,17 +221,18 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     inputStatus: 'Đang SX',
     autoStatus: 'Đang SX',
     deposit: 0,
+    paidAmount: 0,
     remainingDebt: 0,
     vatInvoiceStatus: 'Chờ xuất gộp',
   });
 
-  // Dedicated formatted text state for inputs with comma separators
   const [unitPriceText, setUnitPriceText] = useState<string>('160,000');
   const [depositText, setDepositText] = useState<string>('0');
   const [inlinePriceText, setInlinePriceText] = useState<string>('150,000');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [keepOpenForNextItem, setKeepOpenForNextItem] = useState(false);
 
-  // Find currently selected customer object from effectiveCustomers (Google Sheet + Directory)
   const currentCustomer = useMemo(() => {
     if (customerMode === 'new') return undefined;
     return (
@@ -208,12 +244,11 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     );
   }, [effectiveCustomers, formData.customerCode, formData.customerName, customerMode]);
 
-  // Derived customer-specific products
+  // STRICT customer-scoped products (never auto-mixed with other customers!)
   const customerProducts = useMemo(() => {
     return getCustomerProducts(currentCustomer, orders);
   }, [currentCustomer, orders]);
 
-  // Pull latest orders/customers/products from Google Sheet
   const handlePullLatestFromSheet = async (silent = false) => {
     if (!onSyncFromSheet || isSyncingSheet) return;
     setIsSyncingSheet(true);
@@ -227,12 +262,11 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
           if (!isNaN(num) && num > maxNum) maxNum = num;
         });
         const freshNextId = `DN${maxNum + 1}`;
-        const defaultCust =
-          freshCusts.find((c) => c.id === initialCustomerCode) || freshCusts[0];
+        const defaultCust = freshCusts.find((c) => c.id === initialCustomerCode) || freshCusts[0];
         const custProds = getCustomerProducts(defaultCust, freshOrders);
         const topProd = initialProductName
           ? custProds.find((p) => p.name === initialProductName)
-          : custProds[0] || getAllFactoryProducts(freshOrders)[0];
+          : custProds[0];
 
         setFormData((prev) => ({
           ...prev,
@@ -240,20 +274,18 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
           customerCode: prev.customerCode || defaultCust?.id || '',
           customerName: prev.customerName || defaultCust?.name || '',
           customerType: prev.customerType || defaultCust?.customerType || 'Khách Sỉ',
+          productCode: prev.productName ? prev.productCode : (topProd?.productCode || ''),
           productName: prev.productName || topProd?.name || '',
+          productImage: prev.productName ? prev.productImage : (topProd?.imageUrl || ''),
           material: prev.productName ? prev.material : (topProd?.material || 'KATE'),
           category: prev.productName ? prev.category : (topProd?.category || 'Áo'),
           color: prev.productName ? prev.color : (topProd?.defaultColor || 'Đen'),
           size: prev.productName ? prev.size : (topProd?.defaultSize || 'S, M, L'),
           unitPrice: prev.productName ? prev.unitPrice : (topProd?.unitPrice || 160000),
         }));
-        if (topProd?.unitPrice) {
-          setUnitPriceText(formatWithCommas(topProd.unitPrice));
-        }
+        if (topProd?.unitPrice) setUnitPriceText(formatWithCommas(topProd.unitPrice));
         if (!silent) {
-          setSelectedProductFeedback(
-            `✓ Đã lấy dữ liệu mới nhất từ Google Sheet: ${freshOrders.length} đơn hàng, ${freshCusts.length} khách hàng!`
-          );
+          setSelectedProductFeedback(`✓ Đã đồng bộ ${freshOrders.length} đơn & ${freshCusts.length} khách từ Google Sheet!`);
           setTimeout(() => setSelectedProductFeedback(null), 4000);
         }
       }
@@ -264,17 +296,25 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     }
   };
 
-  // Reset or populate initial data when modal opens
   useEffect(() => {
     if (!isOpen) return;
+    setFormError(null);
+    setShowCopyFactoryTemplates(false);
+    setZoomedImageUrl(null);
+    setPaymentPaidAt(getLocalDatetimeNow());
+    setPaymentNoteInput('');
 
     if (orderToEdit) {
+      const paidVal = Number(orderToEdit.paidAmount ?? orderToEdit.deposit ?? 0);
       setFormData({
         ...orderToEdit,
+        paidAmount: paidVal,
+        deposit: paidVal,
         productionStage: orderToEdit.productionStage || getOrderProductionStage(orderToEdit),
       });
       setUnitPriceText(formatWithCommas(orderToEdit.unitPrice || 0));
-      setDepositText(formatWithCommas(orderToEdit.deposit || 0));
+      setDepositText(formatWithCommas(paidVal));
+      setPaymentMethod(orderToEdit.paymentMethod || 'Chuyển khoản');
 
       const matchesExisting = effectiveCustomers.some(
         (c) => c.id === orderToEdit.customerCode || c.name === orderToEdit.customerName
@@ -284,108 +324,164 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     } else {
       const today = new Date().toISOString().slice(0, 10);
       const dl = calculateDeadlineExcludingSundays(today, 14);
-
-      // Default customer: initialCustomerCode or first customer from Google Sheet / Directory
       const defaultCust =
         effectiveCustomers.find((c) => c.id === initialCustomerCode) || effectiveCustomers[0];
-
-      const custCode = defaultCust?.id || '';
+      const custCode = defaultCust?.id || 'KH01';
       const custName = defaultCust?.name || '';
-      const custType = defaultCust?.customerType || 'Khách Sỉ';
+      const custType: 'Khách Sỉ' | 'Khách Lẻ' =
+        defaultCust?.customerType === 'Khách Lẻ' ? 'Khách Lẻ' : 'Khách Sỉ';
 
-      // Default product for this customer (or first product from Google Sheet)
       const custProds = getCustomerProducts(defaultCust, orders);
       const matchedProd = initialProductName
         ? custProds.find((p) => p.name === initialProductName)
-        : custProds[0] || allSheetProducts[0];
+        : custProds[0];
 
-      const initialPrice = matchedProd?.unitPrice || 160000;
+      const initialPrice =
+        custType === 'Khách Lẻ'
+          ? matchedProd?.retailPrice || matchedProd?.unitPrice || 160000
+          : matchedProd?.wholesalePrice || matchedProd?.unitPrice || 160000;
+
       setUnitPriceText(formatWithCommas(initialPrice));
-      setDepositText('0');
-
+      setNewCustPhone('');
+      setNewCustAddress('');
+      setNewCustTaxCode('');
       setCustomerMode(effectiveCustomers.length > 0 ? 'existing' : 'new');
       setSaveProductToCustomer(false);
 
+      // Branch workflow defaults: Khách Lẻ defaults immediate cash/full payment; Khách Sỉ defaults unpaid/credit!
+      const defaultQty = custType === 'Khách Lẻ' ? 1 : 100;
+      const defaultVatRate = custType === 'Khách Lẻ' ? 0 : 0.08;
+      const est = defaultQty * initialPrice;
+      const totalWithVatDefault = est + Math.round(est * defaultVatRate);
+
+      if (custType === 'Khách Lẻ') {
+        setPaymentChoice('full');
+        setPaymentMethod('Tiền mặt');
+        setDepositText(formatWithCommas(totalWithVatDefault));
+      } else {
+        setPaymentChoice('unpaid');
+        setPaymentMethod('Chuyển khoản');
+        setDepositText('0');
+      }
+
       setFormData({
         id: nextOrderId,
-        customerCode: custCode || 'KH01',
+        customerCode: custCode,
         customerName: custName,
         customerType: custType,
         orderDate: today,
         startDate: today,
-        durationDays: 14,
-        deadline: dl,
-        isConfirmed: false,
+        durationDays: custType === 'Khách Lẻ' ? 3 : 14,
+        deadline: custType === 'Khách Lẻ' ? calculateDeadlineExcludingSundays(today, 3) : dl,
+        dueDate: custType === 'Khách Sỉ' ? addDaysISO(today, defaultCust?.paymentTermDays || 15) : today,
+        isConfirmed: custType === 'Khách Lẻ',
+        productCode: matchedProd?.productCode || '',
         productName: matchedProd?.name || '',
+        productImage: matchedProd?.imageUrl || matchedProd?.images?.[0] || '',
         vatBatch: latestBatch || 'Đợt 1',
         material: matchedProd?.material || 'KATE',
         category: matchedProd?.category || 'Áo',
-        color: matchedProd?.defaultColor || 'Trắng, Xanh nhạt',
+        color: matchedProd?.defaultColor || 'Đen',
         size: matchedProd?.defaultSize || 'S, M, L',
-        orderQty: 100,
+        orderQty: defaultQty,
         deliveredQty: 0,
         unitPrice: initialPrice,
         newPrice: matchedProd?.newPrice || '',
-        vatRate: 0.08,
+        vatRate: defaultVatRate,
         notes: '',
         inputStatus: 'Đang SX',
         autoStatus: 'Đang SX',
-        productionStage: 'Chưa cọc',
-        deposit: 0,
-        remainingDebt: 0,
-        vatInvoiceStatus: 'Chờ xuất gộp',
+        productionStage: custType === 'Khách Lẻ' ? 'Chưa may' : 'Chưa cọc',
+        deposit: custType === 'Khách Lẻ' ? totalWithVatDefault : 0,
+        paidAmount: custType === 'Khách Lẻ' ? totalWithVatDefault : 0,
+        remainingDebt: custType === 'Khách Lẻ' ? 0 : totalWithVatDefault,
+        vatInvoiceStatus: custType === 'Khách Lẻ' ? 'Chưa xuất' : 'Chờ xuất gộp',
       });
     }
     setSelectedProductFeedback(null);
   }, [orderToEdit, isOpen, initialCustomerCode, initialProductName]);
 
-  // Handle changing customer from dropdown
+  const applyCustomerTypeWorkflow = (type: 'Khách Sỉ' | 'Khách Lẻ', cust?: Customer) => {
+    if (isEditing) {
+      setFormData((prev) => ({ ...prev, customerType: type }));
+      return;
+    }
+    const today = formData.orderDate || new Date().toISOString().slice(0, 10);
+    if (type === 'Khách Lẻ') {
+      setPaymentChoice('full');
+      setPaymentMethod('Tiền mặt');
+      setFormData((prev) => {
+        const q = prev.orderQty === 100 ? 1 : Number(prev.orderQty) || 1;
+        const p = Number(prev.unitPrice) || 160000;
+        const fullAmt = q * p;
+        setDepositText(formatWithCommas(fullAmt));
+        return {
+          ...prev,
+          customerType: 'Khách Lẻ',
+          orderQty: q,
+          vatRate: 0,
+          durationDays: 3,
+          dueDate: today,
+          deposit: fullAmt,
+          paidAmount: fullAmt,
+          vatInvoiceStatus: 'Chưa xuất',
+        };
+      });
+    } else {
+      setPaymentChoice('unpaid');
+      setPaymentMethod('Chuyển khoản');
+      setDepositText('0');
+      setFormData((prev) => ({
+        ...prev,
+        customerType: 'Khách Sỉ',
+        orderQty: prev.orderQty === 1 ? 100 : prev.orderQty,
+        vatRate: prev.vatRate === 0 ? 0.08 : prev.vatRate,
+        durationDays: prev.durationDays === 3 ? 14 : prev.durationDays,
+        dueDate: addDaysISO(today, cust?.paymentTermDays || 15),
+        deposit: 0,
+        paidAmount: 0,
+        vatInvoiceStatus: 'Chờ xuất gộp',
+      }));
+    }
+  };
+
   const handleSelectCustomer = (customer: Customer) => {
     const custProds = getCustomerProducts(customer, orders);
     const topProd = custProds[0];
-    const type = customer.customerType || (customer.name.toLowerCase().includes('khách lẻ') ? 'Khách Lẻ' : 'Khách Sỉ');
+    const type: 'Khách Sỉ' | 'Khách Lẻ' =
+      customer.customerType === 'Khách Lẻ' ? 'Khách Lẻ' : 'Khách Sỉ';
 
-    if (topProd) {
-      setUnitPriceText(formatWithCommas(topProd.unitPrice));
-      setFormData((prev) => ({
-        ...prev,
-        customerCode: customer.id,
-        customerName: customer.name,
-        customerType: type,
-        productName: topProd.name,
-        material: topProd.material,
-        category: topProd.category,
-        unitPrice: topProd.unitPrice,
-        newPrice: topProd.newPrice || '',
-        color: topProd.defaultColor || 'Đen',
-        size: topProd.defaultSize || '1,2',
-      }));
-      setSelectedProductFeedback(
-        `✓ Đã liên kết "${customer.name}" (${type}) và tải ${custProds.length} sản phẩm riêng!`
-      );
-    } else {
-      setUnitPriceText(formatWithCommas(150000));
-      setFormData((prev) => ({
-        ...prev,
-        customerCode: customer.id,
-        customerName: customer.name,
-        customerType: type,
-        productName: '',
-        material: 'KATE',
-        category: 'Áo',
-        unitPrice: 150000,
-        newPrice: '',
-        color: 'Đen',
-        size: '1,2',
-      }));
-      setSelectedProductFeedback(
-        `✓ Đã chọn "${customer.name}" (${type}). Khách hàng này chưa có sản phẩm mẫu, bạn có thể nhập tên sản phẩm hoặc bấm "+ Thêm sản phẩm mẫu"!`
-      );
-    }
+    const priceForType = topProd
+      ? (type === 'Khách Lẻ' ? topProd.retailPrice : topProd.wholesalePrice) || topProd.unitPrice
+      : 150000;
+
+    setUnitPriceText(formatWithCommas(priceForType));
+    setFormData((prev) => ({
+      ...prev,
+      customerCode: customer.id,
+      customerName: customer.name,
+      customerType: type,
+      productCode: topProd?.productCode || '',
+      productName: topProd?.name || '',
+      productImage: topProd?.imageUrl || topProd?.images?.[0] || '',
+      material: topProd?.material || 'KATE',
+      category: topProd?.category || 'Áo',
+      unitPrice: priceForType,
+      newPrice: topProd?.newPrice || '',
+      color: topProd?.defaultColor || 'Đen',
+      size: topProd?.defaultSize || 'S, M, L',
+    }));
+
+    applyCustomerTypeWorkflow(type, customer);
+
+    setSelectedProductFeedback(
+      topProd
+        ? `✓ Đã chọn "${customer.name}" (${type}) — Hiển thị riêng ${custProds.length} mẫu của khách này.`
+        : `✓ Đã chọn "${customer.name}" (${type}). Khách chưa có mẫu riêng, hãy đăng ký hoặc nhập mẫu mới.`
+    );
     setTimeout(() => setSelectedProductFeedback(null), 3500);
   };
 
-  // Handle unit price change with comma formatting
   const handleUnitPriceInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const rawValue = e.target.value;
     const numericStr = rawValue.replace(/[^\d]/g, '');
@@ -399,23 +495,36 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     setFormData((prev) => ({ ...prev, unitPrice: price }));
   };
 
-  // Handle deposit change with comma formatting
   const handleDepositInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const rawValue = e.target.value;
     const numericStr = rawValue.replace(/[^\d]/g, '');
     const num = numericStr ? parseInt(numericStr, 10) : 0;
     setDepositText(formatWithCommas(numericStr));
-    setFormData((prev) => ({ ...prev, deposit: num }));
+    setFormData((prev) => ({ ...prev, deposit: num, paidAmount: num }));
   };
 
-  const setDepositQuick = (amount: number) => {
-    setDepositText(formatWithCommas(amount));
-    setFormData((prev) => ({ ...prev, deposit: amount }));
+  const handleInlineImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file, 720, 0.72);
+      setInlineProd((prev) => ({ ...prev, imageUrl: compressed }));
+    } catch {
+      setFormError('Không thể xử lý ảnh sản phẩm. Vui lòng thử ảnh khác.');
+    }
   };
 
-  const [formError, setFormError] = useState<string | null>(null);
+  const handleOrderImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file, 720, 0.72);
+      setFormData((prev) => ({ ...prev, productImage: compressed }));
+    } catch {
+      setFormError('Không thể xử lý ảnh sản phẩm.');
+    }
+  };
 
-  // Handle saving an inline customer product directly inside OrderFormModal
   const handleSaveInlineProduct = async () => {
     if (!inlineProd.name.trim()) {
       setFormError('Vui lòng nhập tên sản phẩm!');
@@ -428,40 +537,53 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     setIsSavingInlineProd(true);
     setFormError(null);
     try {
+      const assignedCode =
+        inlineProd.productCode.trim() ||
+        generateCustomerProductCode(currentCustomer.id, customerProducts);
+
       const newProductObj: CustomerProduct = {
+        productCode: assignedCode,
+        customerId: currentCustomer.id,
         name: inlineProd.name.trim(),
         category: inlineProd.category,
         material: inlineProd.material,
         unitPrice: Number(inlineProd.unitPrice) || 0,
         defaultColor: inlineProd.defaultColor,
         defaultSize: inlineProd.defaultSize,
+        specs: inlineProd.specs.trim() || undefined,
+        imageUrl: inlineProd.imageUrl || undefined,
+        images: inlineProd.imageUrl ? [inlineProd.imageUrl] : [],
       };
       await onSaveCustomerProduct(currentCustomer.id, newProductObj);
 
-      // Auto-apply to current order
       setUnitPriceText(formatWithCommas(newProductObj.unitPrice));
       setFormData((prev) => ({
         ...prev,
+        productCode: assignedCode,
         productName: newProductObj.name,
+        productImage: newProductObj.imageUrl || '',
         category: newProductObj.category,
         material: newProductObj.material,
         unitPrice: newProductObj.unitPrice,
         newPrice: '',
         color: newProductObj.defaultColor || 'Đen',
-        size: newProductObj.defaultSize || '1,2',
+        size: newProductObj.defaultSize || 'S, M, L',
       }));
 
       setShowAddProductInline(false);
       setInlineProd({
+        productCode: '',
         name: '',
         category: 'Áo',
         material: 'KATE',
         unitPrice: 150000,
         defaultColor: 'Đen',
-        defaultSize: '1,2',
+        defaultSize: 'S, M, L',
+        specs: '',
+        imageUrl: '',
       });
       setInlinePriceText('150,000');
-      setSelectedProductFeedback(`✓ Đã thêm "${newProductObj.name}" vào danh mục riêng của ${currentCustomer.name}!`);
+      setSelectedProductFeedback(`✓ Đã lưu mẫu [${assignedCode}] "${newProductObj.name}" vào riêng khách ${currentCustomer.name}!`);
       setTimeout(() => setSelectedProductFeedback(null), 3500);
     } catch (err) {
       console.error(err);
@@ -471,86 +593,101 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     }
   };
 
-  // Handle clicking a customer-specific product
-  const handlePickProduct = (prod: CustomerProduct) => {
-    setUnitPriceText(formatWithCommas(prod.unitPrice));
+  const handlePickProduct = (prod: CustomerProduct, isFactoryCopy = false) => {
+    const type = formData.customerType || 'Khách Sỉ';
+    const price =
+      (type === 'Khách Lẻ' ? prod.retailPrice : prod.wholesalePrice) || prod.unitPrice;
+    const assignedCode =
+      isFactoryCopy && currentCustomer
+        ? generateCustomerProductCode(currentCustomer.id, customerProducts)
+        : prod.productCode || '';
+
+    setUnitPriceText(formatWithCommas(price));
     setFormData((prev) => ({
       ...prev,
+      productCode: assignedCode,
       productName: prod.name,
+      productImage: prod.imageUrl || prod.images?.[0] || '',
       category: prod.category,
       material: prod.material,
-      unitPrice: prod.unitPrice,
+      unitPrice: price,
       newPrice: prod.newPrice || '',
       color: prod.defaultColor || prev.color || 'Đen',
-      size: prod.defaultSize || prev.size || '1,2',
+      size: prod.defaultSize || prev.size || 'S, M, L',
     }));
+    if (isFactoryCopy) {
+      setSaveProductToCustomer(true);
+    }
     setSelectedProductFeedback(
-      `✓ Đã chọn "${prod.name}": Đơn giá ${formatVND(prod.unitPrice)} | ${prod.category} (${prod.material})`
+      `✓ Đã chọn mẫu ${assignedCode ? `[${assignedCode}] ` : ''}"${prod.name}": ${formatVND(price)} | ${prod.category} (${prod.material})`
     );
     setTimeout(() => setSelectedProductFeedback(null), 3500);
   };
 
-  // Dynamic automatic calculation of deadline and totals using recalculateOrder
+  // Live financial preview
   const autoCalculations = useMemo(() => {
-    const q = Number(formData.orderQty) || 0;
-    const del = Number(formData.deliveredQty) || 0;
-    const price = Number(formData.unitPrice) || 0;
-    const rate = Number(formData.vatRate) ?? 0.08;
-    const est = q * price;
-    const act = del > 0 ? del * price : 0;
-    const vat = act > 0 ? Math.round(act * rate) : 0;
-    const tot = act > 0 ? act + vat : 0;
+    const previewPaid = isEditing
+      ? Number(formData.paidAmount ?? formData.deposit ?? 0)
+      : paymentChoice === 'unpaid'
+      ? 0
+      : paymentChoice === 'full'
+      ? undefined // calculated below after totalWithVat
+      : Number(formData.deposit ?? 0);
+
+    const preCalc = recalculateOrder({
+      ...formData,
+      paidAmount: previewPaid ?? 0,
+      deposit: previewPaid ?? 0,
+    });
+
+    const contractTotalWithVat = preCalc.estimatedTotalWithVat ?? 0;
+    const finalPaid =
+      !isEditing && paymentChoice === 'full' ? contractTotalWithVat : (preCalc.paidAmount ?? 0);
 
     const calc = recalculateOrder({
       ...formData,
-      estimatedTotal: est,
-      actualTotal: act,
-      vatAmount: vat,
-      totalWithVat: tot,
+      paidAmount: finalPaid,
+      deposit: finalPaid,
     });
 
     return {
-      estimatedTotal: calc.estimatedTotal || est,
-      actualTotal: calc.actualTotal || act,
-      vatAmount: calc.vatAmount || vat,
-      totalWithVat: calc.totalWithVat || tot,
-      deadline: calc.deadline || '',
+      estimatedTotal: calc.estimatedTotal || 0,
+      estimatedTotalWithVat: calc.estimatedTotalWithVat || 0,
+      actualTotal: calc.actualTotal || 0,
+      vatAmount: calc.vatAmount || 0,
+      totalWithVat: calc.totalWithVat || 0,
+      paidAmount: calc.paidAmount || 0,
       remainingDebt: calc.remainingDebt || 0,
-      autoStatus: calc.autoStatus || 'Đang SX',
-      deadlineWarning: calc.deadlineWarning || 'Đúng hạn',
+      advanceAmount: calc.advanceAmount || 0,
+      paymentStatus: calc.paymentStatus || 'Chưa thanh toán',
+      deadline: calc.deadline || '',
     };
   }, [
-    formData.orderQty,
-    formData.deliveredQty,
-    formData.unitPrice,
-    formData.newPrice,
-    formData.vatRate,
-    formData.startDate,
-    formData.durationDays,
-    formData.deadline,
-    formData.deposit,
-    formData.inputStatus,
-    formData.notes,
-    formData.remainingDebt,
+    formData,
+    isEditing,
+    paymentChoice,
   ]);
 
-  // Helper date formatted with Vietnamese weekday (Hooks must be called unconditionally)
+  // Keep depositText synced when paymentChoice === 'full' on new order
+  useEffect(() => {
+    if (!isOpen || isEditing) return;
+    if (paymentChoice === 'full') {
+      setDepositText(formatWithCommas(autoCalculations.estimatedTotalWithVat));
+    } else if (paymentChoice === 'unpaid') {
+      setDepositText('0');
+    }
+  }, [paymentChoice, autoCalculations.estimatedTotalWithVat, isEditing, isOpen]);
+
   const formattedDeadlineVN = useMemo(() => {
     if (!autoCalculations.deadline) return 'Chưa xác định';
     try {
       const d = new Date(autoCalculations.deadline);
       const dayNames = ['Chủ Nhật', 'Thứ Hai', 'Thứ Ba', 'Thứ Tư', 'Thứ Năm', 'Thứ Sáu', 'Thứ Bảy'];
-      const dayName = dayNames[d.getDay()] || '';
-      const day = String(d.getDate()).padStart(2, '0');
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const year = d.getFullYear();
-      return `${dayName}, ${day}/${month}/${year}`;
+      return `${dayNames[d.getDay()] || ''}, ${String(d.getDate()).padStart(2, '0')}/${String(d.getMonth() + 1).padStart(2, '0')}/${d.getFullYear()}`;
     } catch {
       return autoCalculations.deadline;
     }
   }, [autoCalculations.deadline]);
-
-  const [keepOpenForNextItem, setKeepOpenForNextItem] = useState(false);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -558,7 +695,11 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
 
     const q = Number(formData.orderQty);
     if (!formData.id || !formData.productName || isNaN(q) || q <= 0 || !formData.unitPrice) {
-      setFormError('Vui lòng điền đầy đủ thông tin: Mã đơn, Tên sản phẩm, Số lượng đặt (phải > 0) và Đơn giá!');
+      setFormError('Vui lòng điền đầy đủ: Mã đơn, Tên sản phẩm, Số lượng đặt (> 0) và Đơn giá!');
+      return;
+    }
+    if (customerMode === 'new' && !formData.customerName?.trim()) {
+      setFormError('Vui lòng nhập Tên khách hàng mới!');
       return;
     }
 
@@ -566,85 +707,154 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
     try {
       const orderDate = formData.orderDate || new Date().toISOString().slice(0, 10);
       const parsedDate = new Date(orderDate);
-      const year = isNaN(parsedDate.getFullYear()) ? 2026 : parsedDate.getFullYear();
-      const month = isNaN(parsedDate.getMonth()) ? 10 : parsedDate.getMonth() + 1;
-
-      // Ensure batch has a value, defaults to latest batch if empty
+      const year = isNaN(parsedDate.getFullYear()) ? new Date().getFullYear() : parsedDate.getFullYear();
+      const month = isNaN(parsedDate.getMonth()) ? new Date().getMonth() + 1 : parsedDate.getMonth() + 1;
       const finalVatBatch = (formData.vatBatch || '').trim() || latestBatch || 'Đợt 1';
+
+      const cleanCustCode = (formData.customerCode || effectiveCustomers[0]?.id || 'KH01').trim();
+      const cleanCustName = (formData.customerName || effectiveCustomers[0]?.name || '').trim();
+      const cleanCustType: 'Khách Sỉ' | 'Khách Lẻ' =
+        formData.customerType === 'Khách Lẻ' ? 'Khách Lẻ' : 'Khách Sỉ';
+
+      // If creating a NEW customer, persist full customer record first
+      if (customerMode === 'new' && onSaveCustomer) {
+        await onSaveCustomer({
+          id: cleanCustCode,
+          name: cleanCustName,
+          phone: newCustPhone.trim() || undefined,
+          address: newCustAddress.trim() || undefined,
+          taxCode: newCustTaxCode.trim() || undefined,
+          customerType: cleanCustType,
+          createdAt: new Date().toISOString(),
+          customProducts: [],
+        });
+      }
+
+      const paidOnCreate = isEditing
+        ? Number(formData.paidAmount ?? formData.deposit ?? 0)
+        : paymentChoice === 'unpaid'
+        ? 0
+        : paymentChoice === 'full'
+        ? autoCalculations.estimatedTotalWithVat
+        : Number(formData.deposit) || 0;
+
+      const resolvedProductCode =
+        formData.productCode?.trim() ||
+        (currentCustomer ? generateCustomerProductCode(currentCustomer.id, customerProducts) : undefined);
+
+      const persistedPaidOnEdit = Number(formData.paidAmount ?? formData.deposit ?? 0);
 
       const draftOrder: Partial<Order> = {
         id: formData.id.trim(),
-        customerCode: (formData.customerCode || effectiveCustomers[0]?.id || 'KH01').trim(),
-        customerName: (formData.customerName || effectiveCustomers[0]?.name || '').trim(),
-        customerType: formData.customerType || 'Khách Sỉ',
+        customerCode: cleanCustCode,
+        customerName: cleanCustName,
+        customerType: cleanCustType,
         orderDate,
         startDate: formData.startDate || orderDate,
         durationDays: Number(formData.durationDays) || 14,
         deadline: autoCalculations.deadline,
+        dueDate: formData.dueDate || undefined,
         isConfirmed: Boolean(formData.isConfirmed),
+        productCode: resolvedProductCode,
         productName: formData.productName.trim(),
+        productImage: formData.productImage || undefined,
+        items: Array.isArray(formData.items) && formData.items.length > 0 ? formData.items : undefined,
         vatBatch: finalVatBatch,
+        vatInvoiceId: formData.vatInvoiceId,
+        vatInvoiceNumber: formData.vatInvoiceNumber,
         material: formData.material || 'KATE',
         category: formData.category || 'Áo',
         color: formData.color || 'Đen',
         size: formData.size || 'S, M, L',
         orderQty: q,
+        producedQty: formData.producedQty,
+        defectQty: formData.defectQty,
+        returnedQty: formData.returnedQty,
+        productionNote: formData.productionNote,
         deliveredQty: Number(formData.deliveredQty) || 0,
         unitPrice: Number(formData.unitPrice) || 0,
         newPrice: formData.newPrice || '',
         vatRate: Number(formData.vatRate) ?? 0.08,
         notes: formData.notes || '',
         inputStatus: (formData.inputStatus as Order['inputStatus']) || 'Đang SX',
-        deposit: Number(formData.deposit) || 0,
-        remainingDebt: formData.remainingDebt,
+        productionStage:
+          formData.productionStage ||
+          (paidOnCreate === 0 && cleanCustType === 'Khách Sỉ' ? 'Chưa cọc' : 'Chưa may'),
+        // CRITICAL: On new order creation with initialPayment, start at paidAmount = 0 so recordOrderPayment records it ONCE without 2x double-counting
+        deposit: isEditing ? persistedPaidOnEdit : 0,
+        paidAmount: isEditing ? persistedPaidOnEdit : 0,
+        paymentMethod: isEditing ? formData.paymentMethod : undefined,
+        lastPaidAt: isEditing ? formData.lastPaidAt : undefined,
         year,
         month,
         vatInvoiceStatus: (formData.vatInvoiceStatus as Order['vatInvoiceStatus']) || 'Chờ xuất gộp',
+        fabricSource: formData.fabricSource,
       };
 
       const finalOrder = recalculateOrder(draftOrder) as Order;
 
-      await onSave(finalOrder);
+      const initialPayment: InitialOrderPaymentPayload | undefined =
+        !isEditing && paidOnCreate > 0
+          ? {
+              amount: paidOnCreate,
+              method: paymentMethod,
+              paidAt: paymentPaidAt ? new Date(paymentPaidAt).toISOString() : new Date().toISOString(),
+              note:
+                paymentNoteInput.trim() ||
+                (paymentChoice === 'full' ? 'Thanh toán đủ khi tạo đơn' : 'Đặt cọc / thanh toán đợt 1 khi tạo đơn'),
+            }
+          : undefined;
 
-      // If user chose to save this product to customer profile
-      if (saveProductToCustomer && currentCustomer && onSaveCustomerProduct) {
-        await onSaveCustomerProduct(currentCustomer.id, {
+      await onSave(finalOrder, initialPayment);
+
+      // Persist product to customer catalog if requested or new product with image
+      const targetCustId = customerMode === 'new' ? cleanCustCode : currentCustomer?.id;
+      if ((saveProductToCustomer || customerMode === 'new') && targetCustId && onSaveCustomerProduct) {
+        await onSaveCustomerProduct(targetCustId, {
+          productCode: resolvedProductCode,
+          customerId: targetCustId,
           name: finalOrder.productName,
           category: finalOrder.category,
           material: finalOrder.material,
           unitPrice: finalOrder.unitPrice,
+          wholesalePrice: cleanCustType === 'Khách Sỉ' ? finalOrder.unitPrice : undefined,
+          retailPrice: cleanCustType === 'Khách Lẻ' ? finalOrder.unitPrice : undefined,
           newPrice: finalOrder.newPrice,
           defaultColor: finalOrder.color,
           defaultSize: finalOrder.size,
+          imageUrl: finalOrder.productImage,
+          images: finalOrder.productImage ? [finalOrder.productImage] : [],
         });
       }
 
       if (keepOpenForNextItem && !isEditing) {
         const currentNum = parseInt(finalOrder.id.replace(/\D/g, ''), 10) || 0;
         const nextIdStr = `DN${currentNum + 1}`;
-
         setSelectedProductFeedback(
-          `✓ Đã lưu đơn #${finalOrder.id} (${finalOrder.productName}) thành công! Đã mở sẵn mã #${nextIdStr} cho mẫu tiếp theo.`
+          `✓ Đã lưu đơn #${finalOrder.id} (${finalOrder.productName})! Đã mở sẵn mã #${nextIdStr}.`
         );
         setTimeout(() => setSelectedProductFeedback(null), 5000);
 
         setFormData((prev) => ({
           ...prev,
           id: nextIdStr,
+          productCode: '',
           productName: '',
-          orderQty: 100,
+          productImage: '',
           deliveredQty: 0,
           deposit: 0,
+          paidAmount: 0,
           newPrice: '',
           notes: '',
         }));
+        setPaymentChoice(cleanCustType === 'Khách Lẻ' ? 'full' : 'unpaid');
         setDepositText('0');
       } else {
         onClose();
       }
     } catch (err) {
       console.error(err);
-      setFormError('Có lỗi xảy ra khi lưu đơn hàng. Vui lòng kiểm tra lại kết nối mạng.');
+      setFormError('Có lỗi xảy ra khi lưu đơn hàng. Vui lòng thử lại.');
     } finally {
       setIsSubmitting(false);
     }
@@ -654,25 +864,30 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4 overflow-y-auto">
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/80 w-full max-w-4xl overflow-hidden my-4 sm:my-6 max-h-[94vh] flex flex-col animate-in fade-in zoom-in-95 duration-150">
-        
+      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200/80 w-full max-w-4xl overflow-hidden my-4 sm:my-6 max-h-[94vh] flex flex-col">
         {/* MODAL HEADER */}
-        <div className="px-6 py-4.5 border-b border-slate-200 bg-gradient-to-r from-slate-900 via-indigo-950 to-blue-900 text-white flex items-center justify-between shrink-0 shadow-xs">
+        <div className="px-6 py-4 border-b border-slate-200 bg-gradient-to-r from-slate-900 via-indigo-950 to-blue-900 text-white flex items-center justify-between shrink-0">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-white/10 backdrop-blur-md border border-white/20 flex items-center justify-center text-blue-300 shadow-inner">
-              <Package className="w-5 h-5 text-blue-200" />
+            <div className="w-10 h-10 rounded-xl bg-white/10 border border-white/20 flex items-center justify-center text-blue-200">
+              <Package className="w-5 h-5" />
             </div>
             <div>
               <div className="flex items-center gap-2">
                 <h3 className="text-base font-bold text-white tracking-tight">
-                  {isEditing ? `Cập nhật đơn hàng #${formData.id}` : 'Thêm đơn hàng may mặc mới'}
+                  {isEditing ? `Cập nhật đơn hàng #${formData.id}` : 'Tạo đơn hàng may mặc mới'}
                 </h3>
-                <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-blue-500/30 text-blue-200 border border-blue-400/30">
-                  Thời Trang Thiên Ân
+                <span
+                  className={`text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-md border ${
+                    formData.customerType === 'Khách Lẻ'
+                      ? 'bg-amber-500/25 text-amber-200 border-amber-400/40'
+                      : 'bg-blue-500/25 text-blue-200 border-blue-400/40'
+                  }`}
+                >
+                  {formData.customerType || 'Khách Sỉ'}
                 </span>
               </div>
               <p className="text-xs text-blue-200/80 mt-0.5">
-                Đã đồng bộ {effectiveCustomers.length} khách hàng & {allSheetProducts.length} mẫu sản phẩm từ Google Sheet
+                Phân luồng nghiệp vụ Khách Sỉ / Khách Lẻ • Danh mục mẫu riêng từng khách
               </p>
             </div>
           </div>
@@ -683,57 +898,48 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                 onClick={() => handlePullLatestFromSheet(false)}
                 disabled={isSyncingSheet}
                 className="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer"
-                title="Tải danh sách khách hàng, mẫu sản phẩm và mã đơn mới nhất từ Google Sheet"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${isSyncingSheet ? 'animate-spin' : ''}`} />
-                <span className="hidden sm:inline">
-                  {isSyncingSheet ? 'Đang lấy từ GG Sheet...' : 'Lấy dữ liệu từ GG Sheet'}
-                </span>
+                <span className="hidden sm:inline">{isSyncingSheet ? 'Đang lấy...' : 'Đồng bộ GG Sheet'}</span>
               </button>
             )}
             <button
+              type="button"
               onClick={onClose}
-              className="p-2 rounded-xl text-white/70 hover:text-white hover:bg-white/10 transition-colors cursor-pointer"
-              title="Đóng cửa sổ (Esc)"
+              className="p-2 rounded-xl text-white/70 hover:text-white hover:bg-white/10 cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* MODAL BODY FORM */}
-        <form onSubmit={handleSubmit} className="p-5 sm:p-6 space-y-6 text-xs overflow-y-auto flex-1 bg-slate-50/50">
-          
-          {/* ======================================================== */}
-          {/* SECTION 1: CUSTOMER SELECTION & PARTNER INFO             */}
-          {/* ======================================================== */}
+        {/* BODY FORM */}
+        <form onSubmit={handleSubmit} className="p-5 sm:p-6 space-y-5 text-xs overflow-y-auto flex-1 bg-slate-50/50">
+          {/* SECTION 1: CUSTOMER */}
           <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center font-bold">
-                  1
-                </div>
+                <div className="w-7 h-7 rounded-lg bg-blue-50 text-blue-600 flex items-center justify-center font-bold">1</div>
                 <div>
                   <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800">
-                    Đối Tác Khách Hàng & Mã Đơn (Từ Google Sheet)
+                    Khách Hàng (Khách Sỉ / Khách Lẻ) & Mã Đơn
                   </h4>
-                  <p className="text-[11px] text-slate-500">Chọn khách hàng đồng bộ từ Google Sheet hoặc tạo khách mới</p>
+                  <p className="text-[11px] text-slate-500">
+                    Chọn đúng nhóm khách để tự động áp dụng quy trình thanh toán & công nợ phù hợp
+                  </p>
                 </div>
               </div>
 
-              {/* Customer Mode Tabs */}
               <div className="inline-flex p-1 bg-slate-100 rounded-xl border border-slate-200/70 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setCustomerMode('existing')}
-                  className={`px-3 py-1.5 rounded-lg font-semibold transition-all cursor-pointer ${
-                    customerMode === 'existing'
-                      ? 'bg-white text-blue-700 shadow-xs font-bold'
-                      : 'text-slate-600 hover:text-slate-900'
+                  className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                    customerMode === 'existing' ? 'bg-white text-blue-700 shadow-xs font-bold' : 'text-slate-600'
                   }`}
                 >
                   <Building2 className="w-3.5 h-3.5 inline mr-1 text-blue-600" />
-                  Khách hàng trên GG Sheet ({effectiveCustomers.length})
+                  Khách đã có ({effectiveCustomers.length})
                 </button>
                 <button
                   type="button"
@@ -749,17 +955,17 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                       ...prev,
                       customerCode: nextCode,
                       customerName: '',
-                      customerType: 'Khách Sỉ',
+                      productCode: '',
+                      productName: '',
+                      productImage: '',
                     }));
                   }}
-                  className={`px-3 py-1.5 rounded-lg font-semibold transition-all cursor-pointer ${
-                    customerMode === 'new'
-                      ? 'bg-white text-blue-700 shadow-xs font-bold'
-                      : 'text-slate-600 hover:text-slate-900'
+                  className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer ${
+                    customerMode === 'new' ? 'bg-white text-blue-700 shadow-xs font-bold' : 'text-slate-600'
                   }`}
                 >
                   <Plus className="w-3.5 h-3.5 inline mr-1 text-emerald-600" />
-                  + Khách hàng mới
+                  + Tạo khách mới
                 </button>
               </div>
             </div>
@@ -767,22 +973,21 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
             {customerMode === 'existing' ? (
               <div className="grid grid-cols-1 md:grid-cols-4 gap-3.5">
                 <div className="md:col-span-2">
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                    Chọn khách hàng đối tác (Đồng bộ từ GG Sheet):
-                  </label>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Chọn khách hàng *</label>
                   <select
                     value={currentCustomer?.id || formData.customerCode || ''}
                     onChange={(e) => {
                       const cust = effectiveCustomers.find((c) => c.id === e.target.value);
                       if (cust) handleSelectCustomer(cust);
                     }}
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs transition-all"
+                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900"
                   >
                     {effectiveCustomers.map((c) => {
                       const prodCount = getCustomerProducts(c, orders).length;
+                      const labelType = c.customerType === 'Khách Lẻ' ? 'LẺ' : 'SỈ';
                       return (
                         <option key={c.id} value={c.id}>
-                          {c.id} — {c.name} ({prodCount} mẫu trên Sheet) {c.phone ? `• SĐT: ${c.phone}` : ''}
+                          [{labelType}] {c.id} — {c.name} ({prodCount} mẫu riêng)
                         </option>
                       );
                     })}
@@ -790,194 +995,229 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                    Loại khách
-                  </label>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Phân loại khách *</label>
                   <select
                     value={formData.customerType || 'Khách Sỉ'}
-                    onChange={(e) => setFormData({ ...formData, customerType: e.target.value as 'Khách Sỉ' | 'Khách Lẻ' })}
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
+                    onChange={(e) => applyCustomerTypeWorkflow(e.target.value as 'Khách Sỉ' | 'Khách Lẻ', currentCustomer)}
+                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900"
                   >
-                    <option value="Khách Sỉ">Khách sỉ</option>
-                    <option value="Khách Lẻ">Khách lẻ</option>
+                    <option value="Khách Sỉ">🏢 Khách Sỉ (Công nợ / Đặt lô)</option>
+                    <option value="Khách Lẻ">🛍️ Khách Lẻ (Mua trực tiếp)</option>
                   </select>
                 </div>
 
                 <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                    Mã đơn hàng *
-                  </label>
-                  <div className="relative">
-                    <input
-                      type="text"
-                      required
-                      value={formData.id || ''}
-                      onChange={(e) => setFormData({ ...formData, id: e.target.value })}
-                      placeholder="VD: DN7"
-                      className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl font-mono text-xs font-bold text-blue-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
-                    />
-                    <span className="absolute right-3 top-2.5 text-[10px] font-semibold text-slate-400 uppercase">
-                      ID
-                    </span>
-                  </div>
-                </div>
-
-                {/* Prominent Confirmation Checkbox Banner in Section 1 */}
-                <div className="md:col-span-3 p-3 bg-blue-50/80 border-2 border-blue-200 rounded-xl flex items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <input
-                      type="checkbox"
-                      id="isConfirmedModalBanner"
-                      checked={Boolean(formData.isConfirmed)}
-                      onChange={(e) => setFormData({ ...formData, isConfirmed: e.target.checked })}
-                      className="w-5 h-5 rounded text-blue-600 focus:ring-blue-500 cursor-pointer shadow-2xs"
-                    />
-                    <label htmlFor="isConfirmedModalBanner" className="cursor-pointer">
-                      <span className="text-xs font-bold text-slate-900 block">
-                        Chốt đơn hàng này (✓) {formData.isConfirmed ? '— ĐÃ CHỐT ĐƠN' : '— BẤM VÀO ĐÂY ĐỂ CHỐT ĐƠN'}
-                      </span>
-                      <span className="text-[10px] text-slate-500 block">
-                        Xác nhận khách hàng đã chốt mẫu & đồng ý sản xuất
-                      </span>
-                    </label>
-                  </div>
-
-                  <span
-                    className={`px-3 py-1 rounded-full text-xs font-bold font-mono transition-all ${
-                      formData.isConfirmed
-                        ? 'bg-blue-600 text-white shadow-2xs'
-                        : 'bg-slate-200 text-slate-600'
-                    }`}
-                  >
-                    {formData.isConfirmed ? '✓ Đã chốt' : 'Chưa chốt'}
-                  </span>
-                </div>
-
-                {/* Selected customer card preview */}
-                {currentCustomer && (
-                  <div className="md:col-span-3 bg-gradient-to-r from-blue-50/70 via-indigo-50/40 to-slate-50 border border-blue-200/70 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-[11px]">
-                    <div className="flex flex-wrap items-center gap-4 text-slate-700">
-                      <span className="font-bold text-blue-900 flex items-center gap-1.5">
-                        <Building2 className="w-3.5 h-3.5 text-blue-600" />
-                        {currentCustomer.name} ({currentCustomer.id})
-                      </span>
-                      {currentCustomer.phone && (
-                        <span>
-                          SĐT: <strong className="font-mono text-slate-900">{currentCustomer.phone}</strong>
-                        </span>
-                      )}
-                      {currentCustomer.contactPerson && (
-                        <span>Liên hệ: <strong className="text-slate-900">{currentCustomer.contactPerson}</strong></span>
-                      )}
-                      {currentCustomer.address && (
-                        <span className="text-slate-500 truncate max-w-xs">{currentCustomer.address}</span>
-                      )}
-                    </div>
-                    <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-blue-100 text-blue-800 border border-blue-200 flex items-center gap-1 shrink-0">
-                      <Shirt className="w-3 h-3 text-blue-600" />
-                      {customerProducts.length} sản phẩm mẫu riêng
-                    </span>
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                    Mã KH mới *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={formData.customerCode || ''}
-                    onChange={(e) => setFormData({ ...formData, customerCode: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                    Tên khách hàng mới *
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    placeholder="VD: Xưởng May Hải Yến, Cty Thời Trang ABC..."
-                    value={formData.customerName || ''}
-                    onChange={(e) => setFormData({ ...formData, customerName: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                    Mã đơn hàng *
-                  </label>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Mã đơn hàng *</label>
                   <input
                     type="text"
                     required
                     value={formData.id || ''}
                     onChange={(e) => setFormData({ ...formData, id: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl font-mono text-xs font-bold text-blue-700"
+                  />
+                </div>
+              </div>
+            ) : (
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Mã KH mới *</label>
+                  <input
+                    type="text"
+                    required
+                    value={formData.customerCode || ''}
+                    onChange={(e) => setFormData({ ...formData, customerCode: e.target.value })}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Tên khách hàng mới *</label>
+                  <input
+                    type="text"
+                    required
+                    placeholder="Tên shop / công ty / khách lẻ..."
+                    value={formData.customerName || ''}
+                    onChange={(e) => setFormData({ ...formData, customerName: e.target.value })}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Loại khách *</label>
+                  <select
+                    value={formData.customerType || 'Khách Sỉ'}
+                    onChange={(e) => applyCustomerTypeWorkflow(e.target.value as 'Khách Sỉ' | 'Khách Lẻ')}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold"
+                  >
+                    <option value="Khách Sỉ">🏢 Khách Sỉ</option>
+                    <option value="Khách Lẻ">🛍️ Khách Lẻ</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Mã đơn hàng *</label>
+                  <input
+                    type="text"
+                    required
+                    value={formData.id || ''}
+                    onChange={(e) => setFormData({ ...formData, id: e.target.value })}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-blue-700"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Số điện thoại</label>
+                  <input
+                    type="text"
+                    placeholder="09xx xxx xxx"
+                    value={newCustPhone}
+                    onChange={(e) => setNewCustPhone(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Địa chỉ giao hàng</label>
+                  <input
+                    type="text"
+                    placeholder="Địa chỉ shop / xưởng / nhà..."
+                    value={newCustAddress}
+                    onChange={(e) => setNewCustAddress(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">Mã số thuế (nếu VAT)</label>
+                  <input
+                    type="text"
+                    placeholder="MST công ty..."
+                    value={newCustTaxCode}
+                    onChange={(e) => setNewCustTaxCode(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs"
                   />
                 </div>
               </div>
             )}
+
+            {/* Confirmation Checkbox & Customer Summary */}
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <label className="flex items-center gap-2.5 px-3 py-2 bg-blue-50/70 border border-blue-200 rounded-xl cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(formData.isConfirmed)}
+                  onChange={(e) => setFormData({ ...formData, isConfirmed: e.target.checked })}
+                  className="w-4 h-4 rounded text-blue-600 cursor-pointer"
+                />
+                <span className="text-xs font-bold text-slate-900">
+                  Chốt đơn sản xuất (✓) {formData.isConfirmed ? '— Đã chốt mẫu' : ''}
+                </span>
+              </label>
+
+              {currentCustomer && (
+                <div className="text-[11px] text-slate-600 flex items-center gap-3">
+                  <span>
+                    Khách: <strong className="text-slate-900">{currentCustomer.name}</strong>
+                  </span>
+                  {currentCustomer.phone && (
+                    <span className="font-mono">SĐT: {currentCustomer.phone}</span>
+                  )}
+                  <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 font-bold">
+                    {customerProducts.length} mẫu riêng
+                  </span>
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* ======================================================== */}
-          {/* SECTION 2: PRODUCT SPECIFICATION & CATALOG               */}
-          {/* ======================================================== */}
+          {/* SECTION 2: CUSTOMER-SCOPED PRODUCT CATALOG WITH IMAGES */}
           <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold">
-                  2
-                </div>
+                <div className="w-7 h-7 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold">2</div>
                 <div>
                   <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800">
-                    Sản Phẩm May Mặc & Quy Cách
+                    Sản Phẩm Mẫu Riêng Của Khách & Hình Ảnh
                   </h4>
-                  <p className="text-[11px] text-slate-500">Tự động chọn từ mẫu đã đặt hoặc nhập mẫu mới</p>
+                  <p className="text-[11px] text-slate-500">
+                    Chỉ hiển thị danh mục mẫu thuộc khách "{currentCustomer?.name || formData.customerName || 'hiện tại'}" để tránh nhầm mẫu giữa các khách
+                  </p>
                 </div>
               </div>
 
-              {currentCustomer && onSaveCustomerProduct && (
-                <button
-                  type="button"
-                  onClick={() => setShowAddProductInline(!showAddProductInline)}
-                  className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-[11px] font-bold flex items-center gap-1.5 shadow-2xs transition-all cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>+ Đăng ký mẫu mới cho khách này</span>
-                </button>
-              )}
+              <div className="flex items-center gap-2">
+                {allFactoryTemplates.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowCopyFactoryTemplates(!showCopyFactoryTemplates)}
+                    className="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-[11px] font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    <Copy className="w-3.5 h-3.5" />
+                    <span>Sao chép mẫu khác</span>
+                  </button>
+                )}
+                {currentCustomer && onSaveCustomerProduct && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setInlineProd((p) => ({
+                        ...p,
+                        productCode: generateCustomerProductCode(currentCustomer.id, customerProducts),
+                      }));
+                      setShowAddProductInline(!showAddProductInline);
+                    }}
+                    className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200 rounded-xl text-[11px] font-bold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>+ Đăng ký mẫu mới</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            {/* Inline add custom product to customer */}
+            {/* Inline register new product with photo */}
             {showAddProductInline && currentCustomer && (
-              <div className="bg-gradient-to-r from-emerald-50/60 to-teal-50/40 border border-emerald-300 rounded-2xl p-4 space-y-3 shadow-xs">
-                <div className="flex items-center justify-between border-b border-emerald-200/80 pb-2">
+              <div className="bg-emerald-50/50 border border-emerald-300 rounded-2xl p-4 space-y-3">
+                <div className="flex items-center justify-between border-b border-emerald-200 pb-2">
                   <h5 className="font-bold text-emerald-950 text-xs flex items-center gap-1.5">
                     <Sparkles className="w-4 h-4 text-amber-500" />
-                    Thêm sản phẩm mẫu riêng cho đối tác: <strong className="text-emerald-800">{currentCustomer.name}</strong>
+                    Đăng ký mẫu riêng cho khách: <strong>{currentCustomer.name}</strong>
                   </h5>
                   <button
                     type="button"
                     onClick={() => setShowAddProductInline(false)}
-                    className="p-1 text-slate-400 hover:text-slate-600 rounded-lg hover:bg-white/80"
+                    className="p-1 text-slate-400 hover:text-slate-600 cursor-pointer"
                   >
                     <X className="w-4 h-4" />
                   </button>
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
                   <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Mã mẫu SP *</label>
+                    <input
+                      type="text"
+                      value={inlineProd.productCode}
+                      onChange={(e) => setInlineProd({ ...inlineProd, productCode: e.target.value.toUpperCase() })}
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold"
+                    />
+                  </div>
+                  <div className="sm:col-span-2">
                     <label className="block text-[11px] font-semibold text-slate-700 mb-1">Tên sản phẩm *</label>
                     <input
                       type="text"
-                      placeholder="VD: Quần short kaki túi hộp, Áo polo..."
+                      placeholder="VD: Áo sơ mi KATE cổ đức tay dài..."
                       value={inlineProd.name}
                       onChange={(e) => setInlineProd({ ...inlineProd, name: e.target.value })}
                       className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Đơn giá (VNĐ)</label>
+                    <input
+                      type="text"
+                      value={inlinePriceText}
+                      onChange={(e) => {
+                        const raw = e.target.value.replace(/\D/g, '');
+                        const num = raw ? parseInt(raw, 10) : 0;
+                        setInlinePriceText(formatWithCommas(raw));
+                        setInlineProd({ ...inlineProd, unitPrice: num });
+                      }}
+                      className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-mono font-bold text-emerald-700"
                     />
                   </div>
                   <div>
@@ -985,45 +1225,64 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                     <div className="flex gap-1.5">
                       <select
                         value={inlineProd.category}
-                        onChange={(e) => setInlineProd({ ...inlineProd, category: e.target.value as 'Áo' | 'Quần' })}
-                        className="px-2.5 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold"
+                        onChange={(e) => setInlineProd({ ...inlineProd, category: e.target.value })}
+                        className="px-2 py-2 bg-white border border-slate-300 rounded-xl text-xs font-semibold"
                       >
-                        <option value="Áo">Áo</option>
-                        <option value="Quần">Quần</option>
+                        {sheetMeta.categories.map((c) => (
+                          <option key={c} value={c}>{c}</option>
+                        ))}
                       </select>
                       <input
                         type="text"
-                        placeholder="Vải (JEAN, KATE..)"
                         value={inlineProd.material}
-                        onChange={(e) => setInlineProd({ ...inlineProd, material: e.target.value })}
-                        className="flex-1 px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs uppercase font-medium"
+                        onChange={(e) => setInlineProd({ ...inlineProd, material: e.target.value.toUpperCase() })}
+                        className="flex-1 px-2.5 py-2 bg-white border border-slate-300 rounded-xl text-xs uppercase"
                       />
                     </div>
                   </div>
                   <div>
-                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Đơn giá mặc định (VNĐ)</label>
-                    <div className="relative">
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Màu & Size mặc định</label>
+                    <div className="flex gap-1.5">
                       <input
                         type="text"
-                        value={inlinePriceText}
-                        onChange={(e) => {
-                          const raw = e.target.value.replace(/\D/g, '');
-                          const num = raw ? parseInt(raw, 10) : 0;
-                          setInlinePriceText(formatWithCommas(raw));
-                          setInlineProd({ ...inlineProd, unitPrice: num });
-                        }}
-                        className="w-full pl-3 pr-8 py-2 bg-white border border-slate-300 rounded-xl text-xs font-mono font-bold text-emerald-700"
+                        placeholder="Màu"
+                        value={inlineProd.defaultColor}
+                        onChange={(e) => setInlineProd({ ...inlineProd, defaultColor: e.target.value })}
+                        className="w-1/2 px-2.5 py-2 bg-white border border-slate-300 rounded-xl text-xs"
                       />
-                      <span className="absolute right-3 top-2 text-[11px] font-bold text-slate-400">₫</span>
+                      <input
+                        type="text"
+                        placeholder="Size"
+                        value={inlineProd.defaultSize}
+                        onChange={(e) => setInlineProd({ ...inlineProd, defaultSize: e.target.value })}
+                        className="w-1/2 px-2.5 py-2 bg-white border border-slate-300 rounded-xl text-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="sm:col-span-2">
+                    <label className="block text-[11px] font-semibold text-slate-700 mb-1">Ảnh mẫu sản phẩm</label>
+                    <div className="flex items-center gap-2">
+                      {inlineProd.imageUrl && (
+                        <img
+                          src={inlineProd.imageUrl}
+                          alt="Preview"
+                          className="w-10 h-10 rounded-lg object-cover border border-slate-300 shrink-0"
+                        />
+                      )}
+                      <label className="flex-1 px-3 py-2 bg-white border border-dashed border-emerald-400 rounded-xl text-xs font-semibold text-emerald-700 flex items-center justify-center gap-1.5 cursor-pointer hover:bg-emerald-50">
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>{inlineProd.imageUrl ? 'Đổi ảnh mẫu' : 'Tải ảnh mẫu lên'}</span>
+                        <input type="file" accept="image/*" onChange={handleInlineImageUpload} className="hidden" />
+                      </label>
                     </div>
                   </div>
                 </div>
 
-                <div className="flex justify-end gap-2 pt-1">
+                <div className="flex justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => setShowAddProductInline(false)}
-                    className="px-3 py-1.5 text-slate-600 hover:bg-white rounded-xl text-xs font-medium"
+                    className="px-3 py-1.5 text-slate-600 hover:bg-white rounded-xl text-xs font-medium cursor-pointer"
                   >
                     Hủy
                   </button>
@@ -1031,249 +1290,206 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                     type="button"
                     onClick={handleSaveInlineProduct}
                     disabled={isSavingInlineProd}
-                    className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs shadow-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                    className="px-4 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white font-bold rounded-xl text-xs cursor-pointer"
                   >
-                    {isSavingInlineProd ? 'Đang lưu...' : 'Lưu vào danh mục'}
+                    {isSavingInlineProd ? 'Đang lưu...' : 'Lưu mẫu cho khách'}
                   </button>
                 </div>
               </div>
             )}
 
-            {/* Quick Alert Feedback when selecting product */}
             {selectedProductFeedback && (
-              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-medium flex items-center gap-2 animate-in fade-in">
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-medium flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>{selectedProductFeedback}</span>
               </div>
             )}
 
-            {/* Quick Pills for Customer's Saved Products */}
-            {customerProducts.length > 0 && (
+            {/* Strict Customer Product Cards with Thumbnails */}
+            {customerProducts.length > 0 ? (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] text-slate-600 font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <Sparkles className="w-3.5 h-3.5 text-amber-500" />
-                    Sản phẩm của khách hàng "{currentCustomer?.name}" trên GG Sheet (Bấm để điền nhanh):
+                    <Shirt className="w-3.5 h-3.5 text-emerald-600" />
+                    Mẫu riêng của "{currentCustomer?.name}" ({customerProducts.length} mẫu)
                   </span>
-                  <span className="text-[10px] text-slate-400">{customerProducts.length} mẫu</span>
+                  <span className="text-[10px] text-slate-400">Bấm thẻ để chọn đúng mẫu & xem ảnh đối chiếu</span>
                 </div>
-                <div className="flex flex-wrap gap-2 max-h-36 overflow-y-auto p-1.5 bg-slate-50/80 rounded-xl border border-slate-200/70">
+                <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-48 overflow-y-auto p-1.5 bg-slate-50 rounded-xl border border-slate-200/80">
                   {customerProducts.map((p) => {
-                    const isSelected = formData.productName === p.name;
+                    const thumb = p.imageUrl || p.images?.[0];
+                    const isSelected =
+                      (formData.productCode && p.productCode && formData.productCode === p.productCode) ||
+                      formData.productName === p.name;
                     return (
-                      <button
-                        key={p.name}
-                        type="button"
+                      <div
+                        key={p.productCode || p.name}
                         onClick={() => handlePickProduct(p)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-all flex items-center gap-2 cursor-pointer ${
+                        className={`p-2 rounded-xl border transition-all flex items-center gap-2.5 cursor-pointer ${
                           isSelected
-                            ? 'bg-emerald-600 text-white shadow-xs font-bold scale-[1.02]'
-                            : 'bg-white text-slate-800 hover:bg-emerald-50 border border-slate-200 hover:border-emerald-300'
+                            ? 'bg-emerald-50 border-emerald-500 ring-1 ring-emerald-500 shadow-xs'
+                            : 'bg-white border-slate-200 hover:border-emerald-300'
                         }`}
                       >
-                        <span>{p.name}</span>
-                        <span className={`text-[10px] px-1.5 py-0.5 rounded-md font-mono ${isSelected ? 'bg-emerald-700 text-white' : 'bg-slate-100 text-emerald-700 font-bold'}`}>
-                          {formatWithCommas(p.unitPrice)} ₫
-                        </span>
-                        <span className={`text-[10px] opacity-75 ${isSelected ? 'text-emerald-100' : 'text-slate-500'}`}>
-                          [{p.material} • {p.category}]
-                        </span>
-                      </button>
+                        <div className="relative w-12 h-12 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center">
+                          {thumb ? (
+                            <>
+                              <img src={thumb} alt={p.name} className="w-full h-full object-cover" />
+                              <button
+                                type="button"
+                                onClick={(ev) => {
+                                  ev.stopPropagation();
+                                  setZoomedImageUrl(thumb);
+                                }}
+                                className="absolute bottom-0.5 right-0.5 p-0.5 bg-slate-900/70 text-white rounded hover:bg-slate-900"
+                                title="Phóng to ảnh mẫu"
+                              >
+                                <ZoomIn className="w-3 h-3" />
+                              </button>
+                            </>
+                          ) : (
+                            <ImageIcon className="w-5 h-5 text-slate-400" />
+                          )}
+                        </div>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex items-center gap-1.5">
+                            {p.productCode && (
+                              <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-slate-100 text-slate-700">
+                                {p.productCode}
+                              </span>
+                            )}
+                            <span className="text-xs font-bold text-slate-900 truncate">{p.name}</span>
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-0.5">
+                            {p.material} • {p.category} •{' '}
+                            <strong className="font-mono text-emerald-700">{formatWithCommas(p.unitPrice)}₫</strong>
+                          </div>
+                        </div>
+                      </div>
                     );
                   })}
                 </div>
               </div>
+            ) : (
+              <div className="p-3 bg-slate-50 border border-dashed border-slate-300 rounded-xl text-[11px] text-slate-600">
+                Khách hàng này chưa có mẫu lưu trong danh mục riêng. Hãy nhập thông tin sản phẩm bên dưới và tích <strong>"Lưu mẫu vào danh mục riêng của khách"</strong>.
+              </div>
             )}
 
-            {/* Quick Pills for ALL Products on Google Sheet across all customers */}
-            {allSheetProducts.length > 0 && (
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-between">
-                  <span className="text-[11px] text-blue-700 font-bold uppercase tracking-wider flex items-center gap-1.5">
-                    <FileSpreadsheet className="w-3.5 h-3.5 text-blue-600" />
-                    Tất cả mẫu sản phẩm trên Google Sheet ({allSheetProducts.length} mẫu — bấm chọn để tự động lấy Vải, Màu, Size, Giá):
-                  </span>
+            {/* Optional Explicit Copy From Other Factory Templates */}
+            {showCopyFactoryTemplates && allFactoryTemplates.length > 0 && (
+              <div className="p-3 bg-blue-50/50 border border-blue-200 rounded-xl space-y-2">
+                <div className="flex items-center justify-between text-[11px] font-bold text-blue-800">
+                  <span>Sao chép thông số từ mẫu có sẵn tại xưởng (Sẽ cấp mã SP mới cho khách hiện tại):</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowCopyFactoryTemplates(false)}
+                    className="text-slate-500 hover:text-slate-700 cursor-pointer"
+                  >
+                    Đóng
+                  </button>
                 </div>
-                <div className="flex flex-wrap gap-1.5 max-h-32 overflow-y-auto p-1.5 bg-blue-50/40 rounded-xl border border-blue-200/60">
-                  {allSheetProducts.map((p) => {
-                    const isSelected = formData.productName === p.name;
-                    return (
-                      <button
-                        key={`all_${p.name}`}
-                        type="button"
-                        onClick={() => handlePickProduct(p)}
-                        className={`px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all flex items-center gap-1.5 cursor-pointer ${
-                          isSelected
-                            ? 'bg-blue-600 text-white shadow-2xs font-bold'
-                            : 'bg-white text-slate-700 hover:bg-blue-50 border border-slate-200 hover:border-blue-300'
-                        }`}
-                      >
-                        <span>{p.name}</span>
-                        <span className={`text-[10px] px-1 py-0.5 rounded font-mono ${isSelected ? 'bg-blue-700 text-white' : 'bg-slate-100 text-blue-700 font-bold'}`}>
-                          {formatWithCommas(p.unitPrice)}₫
-                        </span>
-                      </button>
-                    );
-                  })}
+                <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto">
+                  {allFactoryTemplates.map((p, idx) => (
+                    <button
+                      key={`${p.customerId}_${p.name}_${idx}`}
+                      type="button"
+                      onClick={() => handlePickProduct(p, true)}
+                      className="px-2.5 py-1 bg-white hover:bg-blue-100 border border-blue-200 rounded-lg text-[11px] font-medium text-slate-700 cursor-pointer"
+                    >
+                      {p.name} ({p.material} • {formatWithCommas(p.unitPrice)}₫)
+                    </button>
+                  ))}
                 </div>
               </div>
             )}
 
-            {/* Product Specifications Form */}
+            {/* Product Specifications & Visual Photo on Order */}
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3.5 pt-1">
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Mã mẫu SP</label>
+                <input
+                  type="text"
+                  value={formData.productCode || ''}
+                  onChange={(e) => setFormData({ ...formData, productCode: e.target.value.toUpperCase() })}
+                  placeholder="Tự sinh (SP-KH...)"
+                  className="w-full px-3 py-2.5 bg-slate-50 border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-800"
+                />
+              </div>
+
               <div className="sm:col-span-2">
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                  Tên sản phẩm may mặc * (Gõ hoặc chọn mẫu từ GG Sheet)
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    required
-                    list="product-name-suggestions"
-                    value={formData.productName || ''}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      const matched = allSheetProducts.find(
-                        (p) => p.name.trim().toLowerCase() === val.trim().toLowerCase()
-                      );
-                      if (matched) {
-                        handlePickProduct(matched);
-                      } else {
-                        setFormData({ ...formData, productName: val });
-                      }
-                    }}
-                    placeholder="VD: Áo sơ mi KATE dài tay, Quần tây 1 ly, Quần Jean ống suông..."
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
-                  />
-                  <datalist id="product-name-suggestions">
-                    {allSheetProducts.map((p) => (
-                      <option key={p.name} value={p.name}>
-                        {`${p.category} • Vải ${p.material} • Giá ${formatWithCommas(p.unitPrice)}₫`}
-                      </option>
-                    ))}
-                    <option value="Áo sơ mi KATE dài tay" />
-                    <option value="Quần tây 1 ly" />
-                    <option value="Quần Jean ống suông" />
-                    <option value="Đồng phục bảo hộ lao động" />
-                    <option value="Đầm suông công sở" />
-                    <option value="Áo sơ mi OXY FORD" />
-                  </datalist>
-                </div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Tên sản phẩm may mặc *</label>
+                <input
+                  type="text"
+                  required
+                  value={formData.productName || ''}
+                  onChange={(e) => setFormData({ ...formData, productName: e.target.value })}
+                  placeholder="VD: Áo sơ mi KATE dài tay, Quần tây 1 ly..."
+                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900"
+                />
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                  Loại hàng (Từ GG Sheet)
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    list="category-options"
-                    value={formData.category || 'Áo'}
-                    onChange={(e) => setFormData({ ...formData, category: e.target.value })}
-                    placeholder="VD: Áo, Quần, Đầm/Váy, Đồng phục..."
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
-                  />
-                  <datalist id="category-options">
-                    {sheetMeta.categories.map((cat) => (
-                      <option key={cat} value={cat} />
-                    ))}
-                  </datalist>
-                </div>
-                {/* Fast Category Select Pills */}
-                <div className="flex flex-wrap items-center gap-1 mt-1.5">
-                  {sheetMeta.categories.slice(0, 6).map((cat) => (
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Ảnh mẫu đối chiếu</label>
+                <div className="flex items-center gap-2">
+                  {formData.productImage && (
                     <button
-                      key={cat}
                       type="button"
-                      onClick={() => setFormData({ ...formData, category: cat })}
-                      className={`px-2 py-0.5 rounded-lg text-[10px] font-bold transition-colors cursor-pointer ${
-                        formData.category === cat
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                      }`}
+                      onClick={() => setZoomedImageUrl(formData.productImage || null)}
+                      className="w-10 h-10 rounded-xl overflow-hidden border border-slate-300 shrink-0 cursor-pointer"
+                      title="Bấm xem ảnh lớn"
                     >
-                      {cat}
+                      <img src={formData.productImage} alt="Mẫu" className="w-full h-full object-cover" />
                     </button>
-                  ))}
+                  )}
+                  <label className="flex-1 px-3 py-2.5 bg-slate-50 hover:bg-slate-100 border border-slate-300 rounded-xl text-[11px] font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer">
+                    <Upload className="w-3.5 h-3.5" />
+                    <span>{formData.productImage ? 'Đổi ảnh' : 'Tải ảnh'}</span>
+                    <input type="file" accept="image/*" onChange={handleOrderImageUpload} className="hidden" />
+                  </label>
                 </div>
               </div>
 
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Loại vải (Từ GG Sheet)</label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    list="material-options"
-                    value={formData.material || 'KATE'}
-                    onChange={(e) => setFormData({ ...formData, material: e.target.value.toUpperCase() })}
-                    placeholder="JEAN, KATE..."
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold uppercase text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
-                  />
-                  <datalist id="material-options">
-                    {sheetMeta.materials.map((mat) => (
-                      <option key={mat} value={mat} />
-                    ))}
-                  </datalist>
-                </div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Loại hàng</label>
+                <input
+                  type="text"
+                  list="category-options"
+                  value={formData.category || 'Áo'}
+                  onChange={(e) => setFormData({ ...formData, category: e.target.value })}
+                  className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold"
+                />
+                <datalist id="category-options">
+                  {sheetMeta.categories.map((cat) => (
+                    <option key={cat} value={cat} />
+                  ))}
+                </datalist>
               </div>
 
-              {/* Fast Material Tags & Fabric Source Selector */}
-              <div className="sm:col-span-2 md:col-span-4 flex flex-wrap items-center justify-between gap-2 text-[11px] bg-slate-50 p-2.5 rounded-xl border border-slate-200">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-slate-500 font-bold mr-1">Vải trên Sheet:</span>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Loại vải</label>
+                <input
+                  type="text"
+                  list="material-options"
+                  value={formData.material || 'KATE'}
+                  onChange={(e) => setFormData({ ...formData, material: e.target.value.toUpperCase() })}
+                  className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold uppercase"
+                />
+                <datalist id="material-options">
                   {sheetMeta.materials.map((mat) => (
-                    <button
-                      key={mat}
-                      type="button"
-                      onClick={() => setFormData({ ...formData, material: mat })}
-                      className={`px-2 py-0.5 rounded-lg font-medium transition-colors cursor-pointer ${
-                        formData.material === mat
-                          ? 'bg-slate-800 text-white font-bold'
-                          : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      {mat}
-                    </button>
+                    <option key={mat} value={mat} />
                   ))}
-                </div>
-
-                <div className="flex items-center gap-1.5">
-                  <span className="text-slate-500 font-bold">Nguồn vải:</span>
-                  <button
-                    type="button"
-                    onClick={() => setFormData({ ...formData, fabricSource: 'Vải Khách', deposit: 0 })}
-                    className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
-                      formData.fabricSource === 'Vải Khách'
-                        ? 'bg-amber-600 text-white shadow-2xs'
-                        : 'bg-white text-slate-700 border border-slate-300 hover:bg-amber-50'
-                    }`}
-                  >
-                    🧵 Vải Khách Cấp
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setFormData({ ...formData, fabricSource: 'Vải Xưởng' })}
-                    className={`px-2.5 py-1 rounded-lg font-bold transition-all cursor-pointer ${
-                      formData.fabricSource === 'Vải Xưởng'
-                        ? 'bg-blue-600 text-white shadow-2xs'
-                        : 'bg-white text-slate-700 border border-slate-300 hover:bg-blue-50'
-                    }`}
-                  >
-                    ✂️ Vải Xưởng Mua
-                  </button>
-                </div>
+                </datalist>
               </div>
 
-              <div className="sm:col-span-1 md:col-span-2">
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Màu sắc (Gợi ý từ GG Sheet)</label>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Màu sắc</label>
                 <input
                   type="text"
                   list="color-options"
                   value={formData.color || ''}
                   onChange={(e) => setFormData({ ...formData, color: e.target.value })}
-                  placeholder="VD: Trắng, Xanh nhạt, Đen, Xám chuột..."
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+                  className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs"
                 />
                 <datalist id="color-options">
                   {sheetMeta.colors.map((c) => (
@@ -1282,15 +1498,14 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                 </datalist>
               </div>
 
-              <div className="sm:col-span-1 md:col-span-2">
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Kích cỡ / Size (Gợi ý từ GG Sheet)</label>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Kích cỡ / Size</label>
                 <input
                   type="text"
                   list="size-options"
                   value={formData.size || 'S, M, L'}
                   onChange={(e) => setFormData({ ...formData, size: e.target.value })}
-                  placeholder="VD: S, M, L hoặc 28, 29, 30, 31..."
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600"
+                  className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs"
                 />
                 <datalist id="size-options">
                   {sheetMeta.sizes.map((s) => (
@@ -1299,341 +1514,423 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                 </datalist>
               </div>
 
-              {/* Checkbox to save new product into customer catalog */}
-              {currentCustomer && (
-                <div className="sm:col-span-2 md:col-span-4 p-2.5 bg-emerald-50/50 border border-emerald-200/80 rounded-xl flex items-center gap-2.5">
-                  <input
-                    type="checkbox"
-                    id="saveToCustomerCatalog"
-                    checked={saveProductToCustomer}
-                    onChange={(e) => setSaveProductToCustomer(e.target.checked)}
-                    className="w-4 h-4 text-emerald-600 rounded border-slate-300 focus:ring-emerald-500 cursor-pointer"
-                  />
-                  <label htmlFor="saveToCustomerCatalog" className="text-xs text-slate-700 cursor-pointer font-medium">
-                    Lưu sản phẩm này vào <strong className="text-emerald-800">danh mục sản phẩm riêng của khách "{currentCustomer.name}"</strong> để tự động gợi ý cho các lần đặt sau
-                  </label>
+              <div className="sm:col-span-2 md:col-span-4 flex flex-wrap items-center justify-between gap-2 bg-slate-50 p-2.5 rounded-xl border border-slate-200">
+                <div className="flex items-center gap-1.5">
+                  <span className="text-[11px] text-slate-500 font-bold">Nguồn vải:</span>
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, fabricSource: 'Vải Khách' })}
+                    className={`px-2.5 py-1 rounded-lg font-bold text-[11px] cursor-pointer ${
+                      formData.fabricSource === 'Vải Khách'
+                        ? 'bg-amber-600 text-white'
+                        : 'bg-white text-slate-700 border border-slate-300'
+                    }`}
+                  >
+                    🧵 Vải Khách Cấp
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFormData({ ...formData, fabricSource: 'Vải Xưởng' })}
+                    className={`px-2.5 py-1 rounded-lg font-bold text-[11px] cursor-pointer ${
+                      formData.fabricSource !== 'Vải Khách'
+                        ? 'bg-blue-600 text-white'
+                        : 'bg-white text-slate-700 border border-slate-300'
+                    }`}
+                  >
+                    ✂️ Vải Xưởng Mua
+                  </button>
                 </div>
-              )}
+
+                {currentCustomer && (
+                  <label className="flex items-center gap-2 text-[11px] text-slate-700 cursor-pointer font-medium">
+                    <input
+                      type="checkbox"
+                      checked={saveProductToCustomer}
+                      onChange={(e) => setSaveProductToCustomer(e.target.checked)}
+                      className="w-4 h-4 text-emerald-600 rounded"
+                    />
+                    <span>Lưu mẫu này vào danh mục riêng của "{currentCustomer.name}"</span>
+                  </label>
+                )}
+              </div>
             </div>
           </div>
 
-          {/* ======================================================== */}
-          {/* SECTION 3: PRICING, QUANTITIES, VAT BATCH & FINANCIALS   */}
-          {/* ======================================================== */}
+          {/* SECTION 3: PRICING, QUANTITY, VAT & PAYMENT TERMS */}
           <div className="bg-white rounded-2xl border border-blue-200/80 shadow-xs p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold">
-                  3
-                </div>
+                <div className="w-7 h-7 rounded-lg bg-indigo-50 text-indigo-600 flex items-center justify-center font-bold">3</div>
                 <div>
                   <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800">
-                    Đơn Giá, Số Lượng & Đợt Xuất Gộp
+                    Đơn Giá, Số Lượng & Thanh Toán / Công Nợ
                   </h4>
-                  <p className="text-[11px] text-slate-500">Đơn giá có dấu phẩy hàng nghìn, đợt nhập tự do không giới hạn</p>
+                  <p className="text-[11px] text-slate-500">
+                    Không mặc định đã thu tiền nếu chưa phát sinh giao dịch thực tế
+                  </p>
                 </div>
               </div>
-
-              <span className="text-[10px] font-bold px-2.5 py-1 rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
-                Tính toán số liệu chuẩn xác
-              </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3.5">
-              
-              {/* UNIT PRICE WITH COMMA SEPARATOR (KEY USER REQUIREMENT) */}
               <div className="sm:col-span-2">
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-[11px] font-bold text-slate-800 flex items-center gap-1.5">
-                    <Coins className="w-3.5 h-3.5 text-blue-600" />
-                    Đơn giá cơ sở (VNĐ) *
-                  </label>
-                  <span className="text-[10px] text-blue-600 font-semibold bg-blue-50 px-2 py-0.5 rounded-md">
-                    Có dấu phẩy theo hàng trăm, hàng nghìn
-                  </span>
+                <label className="text-[11px] font-bold text-slate-800 flex items-center gap-1.5 mb-1.5">
+                  <Coins className="w-3.5 h-3.5 text-blue-600" />
+                  Đơn giá (VNĐ) *
+                </label>
+                {(() => {
+                  const isStaffDeliveredLock =
+                    isEditing && operatorRole === 'STAFF' && (Number(orderToEdit?.deliveredQty) || 0) > 0;
+                  return (
+                    <>
+                      <div className="relative">
+                        <input
+                          type="text"
+                          required
+                          disabled={isStaffDeliveredLock}
+                          value={unitPriceText}
+                          onChange={handleUnitPriceInputChange}
+                          className="w-full pl-3.5 pr-12 py-2.5 bg-white disabled:bg-slate-100 disabled:text-slate-500 border-2 border-blue-300 rounded-xl font-mono text-sm font-bold text-slate-900"
+                        />
+                        <span className="absolute right-3.5 top-2.5 text-xs font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">VNĐ</span>
+                      </div>
+                      {isStaffDeliveredLock && (
+                        <p className="text-[10px] text-amber-700 font-semibold mt-1">
+                          Đơn đã giao — Nhân viên không được sửa đơn giá/SL/VAT (chỉ Quản lý/Admin).
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
+                <div className="mt-1 text-[11px] text-indigo-900 font-medium">
+                  {numberToVietnameseWords(formData.unitPrice || 0)}
                 </div>
-
-                <div className="relative">
-                  <input
-                    type="text"
-                    required
-                    value={unitPriceText}
-                    onChange={handleUnitPriceInputChange}
-                    placeholder="VD: 160,000"
-                    className="w-full pl-3.5 pr-12 py-2.5 bg-white border-2 border-blue-300 rounded-xl font-mono text-sm font-bold text-slate-900 focus:outline-none focus:border-blue-600 focus:ring-2 focus:ring-blue-500/20 shadow-2xs tracking-wide"
-                  />
-                  <div className="absolute right-3.5 top-2.5 flex items-center pointer-events-none">
-                    <span className="text-xs font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded">VNĐ</span>
-                  </div>
-                </div>
-
-                {/* Spelled-out Vietnamese Words Preview */}
-                <div className="mt-1.5 flex items-center gap-1.5 text-[11px] text-slate-600 font-medium">
-                  <span className="text-slate-400">Đọc thành chữ:</span>
-                  <span className="font-semibold text-indigo-900 bg-indigo-50/80 px-2 py-0.5 rounded-md border border-indigo-100">
-                    {numberToVietnameseWords(formData.unitPrice || 0)}
-                  </span>
-                </div>
-
-                {/* Quick Price Buttons */}
-                <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                  <span className="text-[10px] text-slate-400 font-semibold mr-0.5">Chọn nhanh:</span>
-                  {[120000, 150000, 160000, 180000, 220000, 250000].map((p) => (
+                <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                  {[120000, 150000, 160000, 185000, 220000].map((p) => (
                     <button
                       key={p}
                       type="button"
+                      disabled={isEditing && operatorRole === 'STAFF' && (Number(orderToEdit?.deliveredQty) || 0) > 0}
                       onClick={() => setUnitPriceQuick(p)}
-                      className={`px-2 py-0.5 rounded-lg text-[11px] font-mono font-semibold transition-all cursor-pointer ${
-                        formData.unitPrice === p
-                          ? 'bg-blue-600 text-white shadow-2xs'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      className={`px-2 py-0.5 rounded-lg text-[11px] font-mono font-semibold cursor-pointer disabled:opacity-50 ${
+                        formData.unitPrice === p ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-700'
                       }`}
                     >
                       {formatWithCommas(p)}
                     </button>
                   ))}
-                  <button
-                    type="button"
-                    onClick={() => setUnitPriceQuick((Number(formData.unitPrice) || 0) + 10000)}
-                    className="px-2 py-0.5 rounded-lg text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 cursor-pointer"
-                  >
-                    +10k
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setUnitPriceQuick((Number(formData.unitPrice) || 0) + 50000)}
-                    className="px-2 py-0.5 rounded-lg text-[11px] font-bold text-emerald-700 bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 cursor-pointer"
-                  >
-                    +50k
-                  </button>
                 </div>
               </div>
 
-              {/* VAT BATCH INPUT (KEY USER REQUIREMENT: FREE INPUT, NO LIMIT TO BATCH 7) */}
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Số lượng đặt (Cái) *</label>
+                <input
+                  type="number"
+                  required
+                  min={1}
+                  disabled={isEditing && operatorRole === 'STAFF' && (Number(orderToEdit?.deliveredQty) || 0) > 0}
+                  value={formData.orderQty || 0}
+                  onChange={(e) => setFormData({ ...formData, orderQty: Number(e.target.value) })}
+                  className="w-full px-3.5 py-2.5 bg-white disabled:bg-slate-100 border border-slate-300 rounded-xl font-mono text-xs font-bold"
+                />
+                <div className="flex items-center gap-1 mt-1.5">
+                  {(formData.customerType === 'Khách Lẻ' ? [1, 2, 5, 10] : [50, 100, 200, 300]).map((q) => (
+                    <button
+                      key={q}
+                      type="button"
+                      disabled={isEditing && operatorRole === 'STAFF' && (Number(orderToEdit?.deliveredQty) || 0) > 0}
+                      onClick={() => setFormData({ ...formData, orderQty: q })}
+                      className="px-2 py-0.5 bg-slate-100 hover:bg-slate-200 disabled:opacity-50 text-slate-700 rounded text-[10px] font-mono cursor-pointer"
+                    >
+                      {q}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">SL giao thực tế</label>
+                <input
+                  type="number"
+                  min={0}
+                  disabled={isEditing && operatorRole === 'STAFF' && (Number(orderToEdit?.deliveredQty) || 0) > 0}
+                  value={formData.deliveredQty || 0}
+                  onChange={(e) => setFormData({ ...formData, deliveredQty: Number(e.target.value) })}
+                  className="w-full px-3.5 py-2.5 bg-white disabled:bg-slate-100 border border-slate-300 rounded-xl font-mono text-xs font-bold text-emerald-700"
+                />
+                <button
+                  type="button"
+                  disabled={isEditing && operatorRole === 'STAFF' && (Number(orderToEdit?.deliveredQty) || 0) > 0}
+                  onClick={() => setFormData({ ...formData, deliveredQty: Number(formData.orderQty) || 0 })}
+                  className="mt-1.5 px-2 py-0.5 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 text-emerald-700 border border-emerald-200 rounded text-[10px] font-bold cursor-pointer"
+                >
+                  Giao đủ (= {formData.orderQty || 0})
+                </button>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Thuế suất VAT</label>
+                <select
+                  disabled={isEditing && operatorRole === 'STAFF' && (Number(orderToEdit?.deliveredQty) || 0) > 0}
+                  value={String(formData.vatRate ?? 0.08)}
+                  onChange={(e) => setFormData({ ...formData, vatRate: parseFloat(e.target.value) })}
+                  className="w-full px-3 py-2.5 bg-white disabled:bg-slate-100 border border-slate-300 rounded-xl text-xs font-bold"
+                >
+                  <option value="0">0% (Không VAT / Lẻ)</option>
+                  <option value="0.08">8% (VAT chuẩn)</option>
+                  <option value="0.1">10% (VAT 10%)</option>
+                  <option value="0.13">13% (VAT Đợt 1)</option>
+                </select>
+              </div>
+
               <div className="sm:col-span-2">
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-[11px] font-bold text-slate-800 flex items-center gap-1.5">
-                    <Layers className="w-3.5 h-3.5 text-indigo-600" />
-                    Đợt xuất gộp VAT / Đợt sản xuất *
-                  </label>
-                  <span className="text-[10px] text-emerald-700 font-semibold bg-emerald-50 px-2 py-0.5 rounded-md">
-                    Nhập tự do (Đợt 8, 9, 10...)
-                  </span>
-                </div>
-
-                <div className="relative">
-                  <input
-                    type="text"
-                    required
-                    list="vat-batch-datalist"
-                    value={formData.vatBatch || ''}
-                    onChange={(e) => setFormData({ ...formData, vatBatch: e.target.value })}
-                    placeholder="VD: Đợt 8, Đợt 9, Đợt 12, Đợt bổ sung..."
-                    className="w-full pl-3.5 pr-20 py-2.5 bg-white border-2 border-indigo-200 rounded-xl font-medium text-xs text-slate-900 focus:outline-none focus:border-indigo-600 focus:ring-2 focus:ring-indigo-500/20 shadow-2xs"
-                  />
-                  <datalist id="vat-batch-datalist">
-                    {availableBatches.map((b) => (
-                      <option key={b} value={b} />
-                    ))}
-                  </datalist>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const curNum = parseInt((formData.vatBatch || '').replace(/\D/g, ''), 10) || 7;
-                      setFormData({ ...formData, vatBatch: `Đợt ${curNum + 1}` });
-                    }}
-                    className="absolute right-2 top-2 px-2 py-1 text-[10px] font-bold text-indigo-700 bg-indigo-50 hover:bg-indigo-100 rounded-lg border border-indigo-200 transition-colors cursor-pointer"
-                  >
-                    + Đợt kế
-                  </button>
-                </div>
-
-                {/* Batch Quick Selection Pills */}
-                <div className="flex flex-wrap items-center gap-1.5 mt-2">
-                  <span className="text-[10px] text-slate-400 font-semibold mr-0.5">Gợi ý nhanh:</span>
+                <label className="text-[11px] font-bold text-slate-800 flex items-center gap-1.5 mb-1.5">
+                  <Layers className="w-3.5 h-3.5 text-indigo-600" />
+                  Đợt xuất gộp VAT / Đợt SX
+                </label>
+                <input
+                  type="text"
+                  list="vat-batch-datalist"
+                  value={formData.vatBatch || ''}
+                  onChange={(e) => setFormData({ ...formData, vatBatch: e.target.value })}
+                  className="w-full px-3 py-2.5 bg-white border border-indigo-200 rounded-xl text-xs font-medium"
+                />
+                <datalist id="vat-batch-datalist">
+                  {availableBatches.map((b) => (
+                    <option key={b} value={b} />
+                  ))}
+                </datalist>
+                <div className="flex flex-wrap gap-1 mt-1.5">
                   {quickBatches.map((b) => (
                     <button
                       key={b}
                       type="button"
                       onClick={() => setFormData({ ...formData, vatBatch: b })}
-                      className={`px-2.5 py-0.5 rounded-lg text-[11px] font-semibold transition-all cursor-pointer ${
-                        formData.vatBatch === b
-                          ? 'bg-indigo-600 text-white shadow-2xs font-bold'
-                          : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                      className={`px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                        formData.vatBatch === b ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-700'
                       }`}
                     >
                       {b}
                     </button>
                   ))}
-                  <button
-                    type="button"
-                    onClick={() => setFormData({ ...formData, vatBatch: `Đợt ${availableBatches.length + 1}` })}
-                    className="px-2 py-0.5 rounded-lg text-[10px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 cursor-pointer"
-                  >
-                    + Tạo đợt mới
-                  </button>
                 </div>
               </div>
 
-              {/* ORDER QUANTITY */}
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                  Số lượng đặt (Cái) *
-                </label>
-                <div className="relative">
-                  <input
-                    type="number"
-                    required
-                    min={1}
-                    value={formData.orderQty || 0}
-                    onChange={(e) => setFormData({ ...formData, orderQty: Number(e.target.value) })}
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
-                  />
-                  <div className="flex items-center gap-1 mt-1.5">
-                    {[50, 100, 200].map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        onClick={() => setFormData({ ...formData, orderQty: q })}
-                        className="px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded text-[10px] font-mono cursor-pointer"
-                      >
-                        {q}
-                      </button>
-                    ))}
-                    <button
-                      type="button"
-                      onClick={() => setFormData({ ...formData, orderQty: (Number(formData.orderQty) || 0) + 50 })}
-                      className="px-1.5 py-0.5 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded text-[10px] font-bold cursor-pointer"
-                    >
-                      +50
-                    </button>
-                  </div>
-                </div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Hạn thanh toán công nợ</label>
+                <input
+                  type="date"
+                  value={formData.dueDate || ''}
+                  onChange={(e) => setFormData({ ...formData, dueDate: e.target.value })}
+                  className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold"
+                />
               </div>
+            </div>
 
-              {/* DELIVERED QUANTITY */}
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                  SL giao thực tế (Cái)
-                </label>
-                <div className="relative">
-                  <input
-                    type="number"
-                    min={0}
-                    value={formData.deliveredQty || 0}
-                    onChange={(e) => setFormData({ ...formData, deliveredQty: Number(e.target.value) })}
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-emerald-700 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-600 shadow-2xs"
-                  />
-                  <div className="flex items-center gap-1.5 mt-1.5">
-                    <button
-                      type="button"
-                      onClick={() => setFormData({ ...formData, deliveredQty: Number(formData.orderQty) || 0 })}
-                      className="px-2 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded text-[10px] font-bold cursor-pointer"
-                    >
-                      Giao đủ (= {formData.orderQty || 0})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setFormData({ ...formData, deliveredQty: 0 })}
-                      className="px-1.5 py-0.5 bg-slate-100 hover:bg-slate-200 text-slate-500 rounded text-[10px] cursor-pointer"
-                    >
-                      0
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {/* VAT RATE */}
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                  Thuế suất VAT
-                </label>
-                <select
-                  value={String(formData.vatRate)}
-                  onChange={(e) => setFormData({ ...formData, vatRate: parseFloat(e.target.value) })}
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
+            {/* PAYMENT MODE PANEL */}
+            <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-900">
+                  {isEditing ? 'Tình hình thu tiền thực tế trên đơn' : 'Hình thức thanh toán khi tạo đơn *'}
+                </span>
+                <span
+                  className={`px-2.5 py-0.5 rounded-md text-[11px] font-bold ${
+                    autoCalculations.paymentStatus === 'Đã thanh toán đủ'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : autoCalculations.paymentStatus === 'Thanh toán một phần'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-rose-100 text-rose-800'
+                  }`}
                 >
-                  <option value="0.08">8% (VAT Chuẩn xuất gộp)</option>
-                  <option value="0.13">13% (VAT May Mặc Đợt 1)</option>
-                  <option value="0">0% (Không áp dụng VAT)</option>
-                </select>
-                <span className="text-[10px] text-slate-400 block mt-1">
-                  Tiền thuế: <strong className="font-mono text-slate-700">{formatVND(autoCalculations.vatAmount)}</strong>
+                  {autoCalculations.paymentStatus}
                 </span>
               </div>
 
-              {/* DEPOSIT WITH COMMA SEPARATORS */}
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                  Tiền cọc đã nhận (VNĐ)
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    value={depositText}
-                    onChange={handleDepositInputChange}
-                    placeholder="VD: 5,000,000"
-                    className="w-full pl-3.5 pr-8 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
-                  />
-                  <span className="absolute right-3 top-2.5 text-xs font-bold text-slate-400">₫</span>
-                </div>
-                <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setDepositQuick(0)}
-                    className={`px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all cursor-pointer ${
-                      formData.deposit === 0
-                        ? 'bg-amber-600 text-white shadow-2xs'
-                        : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border border-amber-200'
-                    }`}
-                    title="Khách không đặt cọc do vải khách tự cấp"
-                  >
-                    🧵 Cọc 0% (Vải khách)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDepositQuick(Math.round(autoCalculations.estimatedTotal * 0.3))}
-                    className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-[11px] font-semibold cursor-pointer"
-                  >
-                    Cọc 30%
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDepositQuick(Math.round(autoCalculations.estimatedTotal * 0.5))}
-                    className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-[11px] font-bold cursor-pointer"
-                  >
-                    Cọc 50%
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setDepositQuick(Math.round(autoCalculations.estimatedTotal * 0.7))}
-                    className="px-2 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-[11px] font-semibold cursor-pointer"
-                  >
-                    Cọc 70%
-                  </button>
-                </div>
-              </div>
+              {!isEditing ? (
+                <>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentChoice('unpaid');
+                        setDepositText('0');
+                        setFormData((prev) => ({ ...prev, deposit: 0, paidAmount: 0 }));
+                      }}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        paymentChoice === 'unpaid'
+                          ? 'bg-rose-50 border-rose-500 ring-1 ring-rose-500'
+                          : 'bg-white border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="font-bold text-slate-900 text-xs">Chưa thanh toán (Công nợ)</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">Khách thanh toán sau • Ghi nợ 100%</div>
+                    </button>
 
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const suggested = Math.round(autoCalculations.estimatedTotalWithVat * 0.5);
+                        setPaymentChoice('partial');
+                        setDepositText(formatWithCommas(suggested));
+                        setFormData((prev) => ({ ...prev, deposit: suggested, paidAmount: suggested }));
+                      }}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        paymentChoice === 'partial'
+                          ? 'bg-amber-50 border-amber-500 ring-1 ring-amber-500'
+                          : 'bg-white border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="font-bold text-slate-900 text-xs">Thanh toán một phần / Cọc</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">Thu một phần, phần còn lại ghi công nợ</div>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPaymentChoice('full');
+                        setDepositText(formatWithCommas(autoCalculations.estimatedTotalWithVat));
+                        setFormData((prev) => ({
+                          ...prev,
+                          deposit: autoCalculations.estimatedTotalWithVat,
+                          paidAmount: autoCalculations.estimatedTotalWithVat,
+                        }));
+                      }}
+                      className={`p-3 rounded-xl border text-left transition-all cursor-pointer ${
+                        paymentChoice === 'full'
+                          ? 'bg-emerald-50 border-emerald-500 ring-1 ring-emerald-500'
+                          : 'bg-white border-slate-200 hover:border-slate-300'
+                      }`}
+                    >
+                      <div className="font-bold text-slate-900 text-xs">Đã thanh toán đủ 100%</div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">Thu đủ ngay khi tạo đơn (Khách lẻ/trả ngay)</div>
+                    </button>
+                  </div>
+
+                  {paymentChoice !== 'unpaid' && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-200">
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">Số tiền thực nhận (VNĐ)</label>
+                        <input
+                          type="text"
+                          readOnly={paymentChoice === 'full'}
+                          value={depositText}
+                          onChange={handleDepositInputChange}
+                          className={`w-full px-3 py-2 border border-slate-300 rounded-xl font-mono text-xs font-bold text-emerald-800 ${
+                            paymentChoice === 'full' ? 'bg-emerald-50' : 'bg-white'
+                          }`}
+                        />
+                        {paymentChoice === 'partial' && (
+                          <div className="flex gap-1 mt-1">
+                            {[0.3, 0.5, 0.7].map((pct) => (
+                              <button
+                                key={pct}
+                                type="button"
+                                onClick={() => {
+                                  const amt = Math.round(autoCalculations.estimatedTotalWithVat * pct);
+                                  setDepositText(formatWithCommas(amt));
+                                  setFormData((prev) => ({ ...prev, deposit: amt, paidAmount: amt }));
+                                }}
+                                className="px-2 py-0.5 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded text-[10px] font-bold cursor-pointer"
+                              >
+                                {Math.round(pct * 100)}%
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">Phương thức nhận tiền</label>
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setPaymentMethod('Tiền mặt')}
+                            className={`py-2 px-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                              paymentMethod === 'Tiền mặt'
+                                ? 'bg-emerald-600 text-white border-emerald-600'
+                                : 'bg-white text-slate-700 border-slate-300'
+                            }`}
+                          >
+                            <Banknote className="w-3.5 h-3.5" />
+                            Tiền mặt
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPaymentMethod('Chuyển khoản')}
+                            className={`py-2 px-2 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer ${
+                              paymentMethod === 'Chuyển khoản'
+                                ? 'bg-blue-600 text-white border-blue-600'
+                                : 'bg-white text-slate-700 border-slate-300'
+                            }`}
+                          >
+                            <CreditCard className="w-3.5 h-3.5" />
+                            Chuyển khoản
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold text-slate-700 mb-1">Ngày giờ nhận tiền thực tế</label>
+                        <input
+                          type="datetime-local"
+                          value={paymentPaidAt}
+                          onChange={(e) => setPaymentPaidAt(e.target.value)}
+                          className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-[11px] font-semibold"
+                        />
+                      </div>
+
+                      <div className="sm:col-span-3">
+                        <input
+                          type="text"
+                          value={paymentNoteInput}
+                          onChange={(e) => setPaymentNoteInput(e.target.value)}
+                          placeholder="Ghi chú giao dịch thu tiền (VD: Khách CK VCB đặt cọc...)..."
+                          className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs"
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-3 bg-white p-3 rounded-xl border border-slate-200">
+                  <div className="flex items-center gap-5">
+                    <div>
+                      <span className="text-[10px] text-slate-500 uppercase block">Đã thực thu</span>
+                      <strong className="font-mono text-sm text-emerald-700">{formatVND(autoCalculations.paidAmount)}</strong>
+                    </div>
+                    <div>
+                      <span className="text-[10px] text-slate-500 uppercase block">Còn nợ phải thu</span>
+                      <strong className="font-mono text-sm text-rose-600">{formatVND(autoCalculations.remainingDebt)}</strong>
+                    </div>
+                  </div>
+                  {orderToEdit && onOpenPaymentModal && autoCalculations.remainingDebt > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onClose();
+                        onOpenPaymentModal(orderToEdit);
+                      }}
+                      className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Banknote className="w-4 h-4" />
+                      <span>Ghi nhận thanh toán thêm</span>
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
-          {/* ======================================================== */}
-          {/* SECTION 4: PRODUCTION SCHEDULE & DEADLINE                */}
-          {/* ======================================================== */}
+          {/* SECTION 4: SCHEDULE */}
           <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-5 space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center font-bold">
-                  4
-                </div>
+                <div className="w-7 h-7 rounded-lg bg-amber-50 text-amber-600 flex items-center justify-center font-bold">4</div>
                 <div>
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800">
-                    Kế Hoạch & Tiến Độ Sản Xuất
-                  </h4>
-                  <p className="text-[11px] text-slate-500">Tự động tính ngày bàn giao loại trừ các ngày Chủ nhật</p>
+                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800">Kế Hoạch Sản Xuất & Bàn Giao</h4>
+                  <p className="text-[11px] text-slate-500">Tách bạch Ngày tạo đơn với Ngày nhận tiền thực tế</p>
                 </div>
               </div>
-
               <div className="text-[11px] font-semibold text-slate-600 bg-slate-100 px-3 py-1 rounded-xl flex items-center gap-1.5">
                 <Calendar className="w-3.5 h-3.5 text-slate-500" />
                 <span>Hạn giao: <strong className="text-blue-900">{formattedDeadlineVN}</strong></span>
@@ -1642,318 +1939,230 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
 
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3.5">
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Ngày đặt hàng</label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Ngày tạo đơn</label>
                 <input
                   type="date"
                   value={formData.orderDate || ''}
                   onChange={(e) => setFormData({ ...formData, orderDate: e.target.value })}
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
+                  className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold"
                 />
               </div>
-
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Ngày bắt đầu SX</label>
                 <input
                   type="date"
                   value={formData.startDate || ''}
                   onChange={(e) => setFormData({ ...formData, startDate: e.target.value })}
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
+                  className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-semibold"
                 />
               </div>
-
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                  Số ngày HT (trừ CN)
-                </label>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    type="number"
-                    min={1}
-                    max={90}
-                    value={formData.durationDays || 14}
-                    onChange={(e) => setFormData({ ...formData, durationDays: Number(e.target.value) })}
-                    className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
-                  />
-                  <div className="flex gap-1 shrink-0">
-                    {[7, 10, 14, 21].map((d) => (
-                      <button
-                        key={d}
-                        type="button"
-                        onClick={() => setFormData({ ...formData, durationDays: d })}
-                        className={`px-2 py-2 rounded-lg text-[10px] font-bold transition-colors cursor-pointer ${
-                          formData.durationDays === d
-                            ? 'bg-amber-600 text-white'
-                            : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                        }`}
-                      >
-                        {d}d
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Số ngày HT (trừ CN)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={90}
+                  value={formData.durationDays || 14}
+                  onChange={(e) => setFormData({ ...formData, durationDays: Number(e.target.value) })}
+                  className="w-full px-3 py-2.5 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold"
+                />
               </div>
-
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">
-                  Hạn bàn giao (tính tự động)
-                </label>
-                <div className="px-3.5 py-2.5 bg-blue-50/60 border border-blue-200 rounded-xl font-mono font-bold text-blue-900 text-xs flex items-center justify-between shadow-2xs">
-                  <span className="flex items-center gap-1.5">
-                    <Clock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                    {autoCalculations.deadline || 'Chưa xác định'}
-                  </span>
-                  <span className="text-[10px] bg-blue-200/80 text-blue-900 font-bold px-1.5 py-0.5 rounded">
-                    {formData.durationDays || 14} ngày
-                  </span>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Hạn bàn giao (auto)</label>
+                <div className="px-3 py-2.5 bg-blue-50/60 border border-blue-200 rounded-xl font-mono font-bold text-blue-900 text-xs flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  <span>{autoCalculations.deadline || 'Chưa xác định'}</span>
                 </div>
               </div>
             </div>
           </div>
 
-          {/* ======================================================== */}
-          {/* SECTION 5: LIVE FINANCIAL SUMMARY INVOICE PREVIEW        */}
-          {/* ======================================================== */}
-          <div className="p-4 sm:p-5 bg-gradient-to-br from-slate-900 via-indigo-950 to-blue-950 text-white rounded-2xl shadow-md border border-slate-800 space-y-3">
+          {/* LIVE FINANCIAL SUMMARY */}
+          <div className="p-4 sm:p-5 bg-gradient-to-br from-slate-900 via-indigo-950 to-blue-950 text-white rounded-2xl shadow-md space-y-3">
             <div className="flex items-center justify-between border-b border-white/10 pb-2.5">
               <span className="text-xs font-bold uppercase tracking-wider text-blue-300 flex items-center gap-2">
                 <Receipt className="w-4 h-4 text-emerald-400" />
-                Bảng Tổng Hợp Tài Chính Đơn Hàng (Thời Gian Thực)
+                Tổng Hợp Tài Chính Đơn Hàng
               </span>
-              <span className="text-[10px] font-mono text-blue-200/80 bg-white/10 px-2.5 py-0.5 rounded-full">
-                {formData.orderQty || 0} sản phẩm × {formatWithCommas(formData.unitPrice || 0)} ₫
+              <span className="text-[10px] font-mono text-blue-200 bg-white/10 px-2.5 py-0.5 rounded-md">
+                {formData.orderQty || 0} cái × {formatWithCommas(formData.unitPrice || 0)} ₫
               </span>
             </div>
 
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 pt-1">
-              <div className="bg-white/5 p-3 rounded-xl border border-white/10">
-                <span className="text-[10px] text-slate-400 block uppercase font-semibold">Tạm tính:</span>
-                <strong className="font-mono text-white font-bold block text-sm mt-0.5">
-                  {formatVND(autoCalculations.estimatedTotal)}
-                </strong>
-                <span className="text-[9px] text-slate-400">SL đặt × Đơn giá</span>
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+              <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
+                <span className="text-[10px] text-slate-400 block uppercase">Giá trị đặt (+VAT)</span>
+                <strong className="font-mono text-white text-sm">{formatVND(autoCalculations.estimatedTotalWithVat)}</strong>
               </div>
-
-              <div className="bg-white/5 p-3 rounded-xl border border-white/10">
-                <span className="text-[10px] text-emerald-300 block uppercase font-semibold">Doanh thu thực:</span>
-                <strong className="font-mono text-emerald-400 font-bold block text-sm mt-0.5">
-                  {formatVND(autoCalculations.actualTotal)}
-                </strong>
-                <span className="text-[9px] text-emerald-300/70">{formData.deliveredQty || 0} cái đã giao</span>
+              <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
+                <span className="text-[10px] text-emerald-300 block uppercase">Giá trị đã giao</span>
+                <strong className="font-mono text-emerald-400 text-sm">{formatVND(autoCalculations.actualTotal)}</strong>
               </div>
-
-              <div className="bg-white/5 p-3 rounded-xl border border-white/10">
-                <span className="text-[10px] text-slate-400 block uppercase font-semibold">Tiền thuế VAT:</span>
-                <strong className="font-mono text-blue-200 font-bold block text-sm mt-0.5">
-                  {formatVND(autoCalculations.vatAmount)}
-                </strong>
-                <span className="text-[9px] text-slate-400">Thuế suất {((formData.vatRate ?? 0.08) * 100).toFixed(0)}%</span>
+              <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
+                <span className="text-[10px] text-slate-400 block uppercase">VAT thực giao ({Math.round((formData.vatRate ?? 0.08) * 100)}%)</span>
+                <strong className="font-mono text-blue-200 text-sm">{formatVND(autoCalculations.vatAmount)}</strong>
               </div>
-
-              <div className="bg-white/5 p-3 rounded-xl border border-white/10">
-                <span className="text-[10px] text-cyan-300 block uppercase font-semibold">Tổng cộng (+VAT):</span>
-                <strong className="font-mono text-cyan-300 font-bold block text-sm mt-0.5">
-                  {formatVND(autoCalculations.totalWithVat)}
-                </strong>
-                <span className="text-[9px] text-cyan-200/70">Cả gốc lẫn thuế</span>
+              <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
+                <span className="text-[10px] text-cyan-300 block uppercase">Phải thu đã giao</span>
+                <strong className="font-mono text-cyan-300 text-sm">{formatVND(autoCalculations.totalWithVat)}</strong>
               </div>
-
-              <div className="bg-white/5 p-3 rounded-xl border border-white/10">
-                <span className="text-[10px] text-amber-300 block uppercase font-semibold">Tiền cọc nhận:</span>
-                <strong className="font-mono text-amber-300 font-bold block text-sm mt-0.5">
-                  {formatVND(formData.deposit || 0)}
-                </strong>
-                <span className="text-[9px] text-amber-200/70">Đã thanh toán</span>
+              <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
+                <span className="text-[10px] text-amber-300 block uppercase">Đã thực thu</span>
+                <strong className="font-mono text-amber-300 text-sm">{formatVND(autoCalculations.paidAmount)}</strong>
               </div>
-
-              <div className="bg-white/10 p-3 rounded-xl border border-emerald-400/30">
-                <span className="text-[10px] text-rose-300 block uppercase font-semibold">Còn nợ phải thu:</span>
-                <strong className="font-mono text-rose-300 font-bold block text-sm mt-0.5">
-                  {formatVND(autoCalculations.remainingDebt)}
+              <div className="bg-white/10 p-2.5 rounded-xl border border-rose-400/30">
+                <span className="text-[10px] text-rose-300 block uppercase">
+                  {autoCalculations.advanceAmount > 0 ? 'Trả trước / Cọc dư' : 'Nợ thực giao'}
+                </span>
+                <strong className={`font-mono text-sm ${autoCalculations.advanceAmount > 0 ? 'text-emerald-300' : 'text-rose-300'}`}>
+                  {autoCalculations.advanceAmount > 0
+                    ? `+${formatVND(autoCalculations.advanceAmount)}`
+                    : formatVND(autoCalculations.remainingDebt)}
                 </strong>
-                <span className="text-[9px] text-rose-200/70">Tổng tiền - Cọc</span>
               </div>
             </div>
           </div>
 
-          {/* ======================================================== */}
-          {/* SECTION 6: STATUS & PRODUCTION NOTES                     */}
-          {/* ======================================================== */}
-          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-7 h-7 rounded-lg bg-purple-50 text-purple-600 flex items-center justify-center font-bold">
-                  5
-                </div>
-                <div>
-                  <h4 className="text-xs font-bold uppercase tracking-wider text-slate-800">
-                    Trạng Thái Đơn Hàng & Ghi Chú May Mặc
-                  </h4>
-                  <p className="text-[11px] text-slate-500">Tiến độ xưởng may, xuất hóa đơn và yêu cầu kỹ thuật</p>
-                </div>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3.5">
+          {/* SECTION 5: STATUS & NOTES */}
+          <div className="bg-white rounded-2xl border border-slate-200/80 shadow-xs p-4 sm:p-5 space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Trạng thái sản xuất</label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Trạng thái đơn</label>
+                {(() => {
+                  const hasFinancialActivity =
+                    isEditing &&
+                    ((Number(orderToEdit?.deliveredQty) || 0) > 0 || (Number(orderToEdit?.paidAmount) || 0) > 0);
+                  const cancelDisabled = operatorRole === 'STAFF' || hasFinancialActivity;
+                  return (
+                    <>
+                      <select
+                        value={formData.inputStatus || 'Đang SX'}
+                        onChange={(e) => setFormData({ ...formData, inputStatus: e.target.value as Order['inputStatus'] })}
+                        className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold"
+                      >
+                        <option value="Đang SX">Đang SX</option>
+                        <option value="Hoàn thành">Hoàn thành</option>
+                        <option value="Đã hủy" disabled={cancelDisabled}>
+                          Đã hủy {hasFinancialActivity ? '(Dùng "Hủy đơn đồng bộ" trong Chi tiết đơn)' : ''}
+                        </option>
+                      </select>
+                      {hasFinancialActivity && (
+                        <p className="text-[10px] text-amber-700 mt-1">
+                          Đơn đã giao hoặc có thanh toán: vui lòng dùng nút "Hủy đơn đồng bộ" ở Sổ đơn để xử lý công nợ an toàn.
+                        </p>
+                      )}
+                    </>
+                  );
+                })()}
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Công đoạn sản xuất</label>
                 <select
-                  value={formData.inputStatus || 'Đang SX'}
-                  onChange={(e) =>
-                    setFormData({ ...formData, inputStatus: e.target.value as Order['inputStatus'] })
-                  }
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
+                  value={formData.productionStage || 'Chưa may'}
+                  onChange={(e) => setFormData({ ...formData, productionStage: e.target.value as ProductionStage })}
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold"
                 >
-                  <option value="Đang SX">⚙️ Đang sản xuất</option>
-                  <option value="Hoàn thành">✅ Hoàn thành xuất xưởng</option>
-                  <option value="Đã hủy">❌ Hủy đơn hàng</option>
+                  <option value="Chưa cọc">Chưa cọc</option>
+                  <option value="Chưa may">Chưa may</option>
+                  <option value="Đang may">Đang may</option>
+                  <option value="May xong">May xong</option>
+                  <option value="Giao hàng">Giao hàng</option>
                 </select>
               </div>
-
               <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Công đoạn chuyền may</label>
-                <select
-                  value={formData.productionStage || 'Chưa cọc'}
-                  onChange={(e) =>
-                    setFormData({
-                      ...formData,
-                      productionStage: e.target.value as ProductionStage,
-                    })
-                  }
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
-                >
-                  <option value="Chưa cọc">⏳ 1. Chưa cọc</option>
-                  <option value="Chưa may">✂️ 2. Chưa may</option>
-                  <option value="Đang may">🧵 3. Đang may</option>
-                  <option value="May xong">✨ 4. May xong</option>
-                  <option value="Giao hàng">🚚 5. Giao hàng</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Trạng thái hóa đơn VAT</label>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Trạng thái HĐ VAT</label>
                 <select
                   value={formData.vatInvoiceStatus || 'Chờ xuất gộp'}
-                  onChange={(e) =>
-                    setFormData({
-                      ...formData,
-                      vatInvoiceStatus: e.target.value as Order['vatInvoiceStatus'],
-                    })
-                  }
-                  className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
+                  onChange={(e) => setFormData({ ...formData, vatInvoiceStatus: e.target.value as Order['vatInvoiceStatus'] })}
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs font-bold"
                 >
-                  <option value="Chờ xuất gộp">⏳ Chờ xuất gộp theo đợt</option>
-                  <option value="Đã xuất gộp">🧾 Đã xuất gộp VAT</option>
-                  <option value="Chưa xuất">Chưa xuất hóa đơn</option>
+                  <option value="Chờ xuất gộp">Chờ xuất gộp</option>
+                  <option value="Đã xuất gộp">Đã xuất gộp</option>
+                  <option value="Chưa xuất">Chưa xuất</option>
                 </select>
               </div>
-
-              <div className="flex items-center pt-2 sm:pt-6">
-                <label className="flex items-center gap-3 p-2 bg-slate-50 hover:bg-slate-100 border border-slate-200 rounded-xl cursor-pointer transition-colors w-full">
-                  <input
-                    type="checkbox"
-                    checked={Boolean(formData.isConfirmed)}
-                    onChange={(e) => setFormData({ ...formData, isConfirmed: e.target.checked })}
-                    className="w-4 h-4 rounded text-blue-600 focus:ring-blue-500 cursor-pointer"
-                  />
-                  <div>
-                    <span className="text-xs font-bold text-slate-800 block">Chốt đơn hàng (✓)</span>
-                    <span className="text-[10px] text-slate-500">Khách đã xác nhận may</span>
-                  </div>
-                </label>
-              </div>
-
-              {/* Order Notes */}
               <div className="sm:col-span-3">
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-[11px] font-bold text-slate-700">
-                    Ghi chú kỹ thuật may & giao nhận:
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    {['Đã ứng vải', 'Giao làm 2 đợt', 'Đóng gói từng cái', 'In logo ngực'].map((chip) => (
-                      <button
-                        key={chip}
-                        type="button"
-                        onClick={() => {
-                          const cur = formData.notes || '';
-                          const next = cur ? `${cur}, ${chip}` : chip;
-                          setFormData({ ...formData, notes: next });
-                        }}
-                        className="px-2 py-0.5 rounded text-[10px] bg-slate-100 hover:bg-slate-200 text-slate-600 font-medium cursor-pointer"
-                      >
-                        +{chip}
-                      </button>
-                    ))}
-                  </div>
-                </div>
+                <label className="block text-[11px] font-bold text-slate-700 mb-1">Ghi chú kỹ thuật & giao nhận</label>
                 <textarea
                   rows={2}
                   value={formData.notes || ''}
                   onChange={(e) => setFormData({ ...formData, notes: e.target.value })}
-                  placeholder="Ghi chú quy cách đường may, cúc áo, bao bì, phụ thu, đóng gói, địa chỉ giao nhận..."
-                  className="w-full px-3.5 py-2 bg-white border border-slate-300 rounded-xl text-xs font-medium text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-600 shadow-2xs"
+                  placeholder="Ghi chú quy cách đường may, đóng gói, địa chỉ giao..."
+                  className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl text-xs"
                 />
               </div>
             </div>
           </div>
 
           {formError && (
-            <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-medium flex items-center justify-between gap-2 animate-in fade-in my-2">
+            <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 rounded-xl text-xs font-medium flex items-center justify-between gap-2">
               <div className="flex items-center gap-2">
                 <AlertCircle className="w-4 h-4 text-rose-500 shrink-0" />
                 <span>{formError}</span>
               </div>
-              <button type="button" onClick={() => setFormError(null)} className="text-rose-500 hover:text-rose-700 cursor-pointer">
+              <button type="button" onClick={() => setFormError(null)} className="cursor-pointer">
                 <X className="w-4 h-4" />
               </button>
             </div>
           )}
 
-          {/* ======================================================== */}
-          {/* MODAL FOOTER ACTIONS                                     */}
-          {/* ======================================================== */}
+          {/* FOOTER */}
           <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 sticky bottom-0 bg-white/95 backdrop-blur-md p-2 -mx-5 -mb-5 px-6 rounded-b-2xl shadow-lg">
             <span className="text-[11px] text-slate-500 flex items-center gap-1">
               <Info className="w-3.5 h-3.5 text-blue-500" />
-              Đơn hàng sẽ được lưu vào hệ thống Thời Trang Thiên Ân & tự động đồng bộ
+              Dữ liệu công nợ & thanh toán được ghi nhận tách bạch
             </span>
-
             <div className="flex items-center gap-2.5">
               <button
                 type="button"
                 onClick={onClose}
-                className="px-4 py-2.5 border border-slate-300 text-slate-700 rounded-xl hover:bg-slate-100 font-semibold text-xs transition-colors cursor-pointer"
+                className="px-4 py-2.5 border border-slate-300 text-slate-700 rounded-xl hover:bg-slate-100 font-semibold text-xs cursor-pointer"
               >
                 Hủy bỏ
               </button>
-
               {!isEditing && (
                 <button
                   type="submit"
                   onClick={() => setKeepOpenForNextItem(true)}
                   disabled={isSubmitting}
-                  className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs transition-all shadow-md disabled:opacity-50 flex items-center gap-1.5 cursor-pointer"
-                  title="Lưu mẫu hiện tại và giữ nguyên thông tin khách sỉ để nhập tiếp mẫu khác"
+                  className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
                   <span>{isSubmitting ? 'Đang lưu...' : 'Lưu & Thêm Mẫu Tiếp'}</span>
                 </button>
               )}
-
               <button
                 type="submit"
                 onClick={() => setKeepOpenForNextItem(false)}
                 disabled={isSubmitting}
-                className="px-6 py-2.5 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl font-bold text-xs transition-all shadow-md hover:shadow-lg disabled:opacity-50 flex items-center gap-2 cursor-pointer"
+                className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer"
               >
                 <Package className="w-4 h-4" />
-                <span>
-                  {isSubmitting ? 'Đang lưu...' : isEditing ? 'Lưu Cập Nhật Đơn Hàng' : 'Lưu & Hoàn Tất'}
-                </span>
+                <span>{isSubmitting ? 'Đang lưu...' : isEditing ? 'Lưu Cập Nhật' : 'Lưu Đơn Hàng'}</span>
               </button>
             </div>
           </div>
         </form>
       </div>
+
+      {/* Image Lightbox Modal */}
+      {zoomedImageUrl && (
+        <div
+          className="fixed inset-0 z-[60] bg-slate-950/85 flex items-center justify-center p-4"
+          onClick={() => setZoomedImageUrl(null)}
+        >
+          <div className="relative max-w-2xl max-h-[85vh] bg-white rounded-2xl p-2 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+            <button
+              type="button"
+              onClick={() => setZoomedImageUrl(null)}
+              className="absolute -top-3 -right-3 w-8 h-8 rounded-full bg-slate-900 text-white flex items-center justify-center shadow-lg cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+            <img src={zoomedImageUrl} alt="Phóng to mẫu sản phẩm" className="max-h-[78vh] w-auto rounded-xl object-contain" />
+          </div>
+        </div>
+      )}
     </div>
   );
 };

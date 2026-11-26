@@ -16,7 +16,17 @@ import {
   ShieldCheck,
   Zap,
 } from 'lucide-react';
-import { Order, Customer } from '../types/order';
+import {
+  Order,
+  Customer,
+  DeliveryRecord,
+  PaymentTransaction,
+  PaymentAllocation,
+  CustomerAdvance,
+  SalesReturnRecord,
+  ValueAdjustmentRecord,
+  VatInvoice,
+} from '../types/order';
 import {
   initAuth,
   googleSignIn,
@@ -40,15 +50,39 @@ import {
   SpreadsheetInfo,
   SheetSyncConfig,
 } from '../services/googleSheetsService';
+import {
+  SHEET_TABS,
+  ensureAllArdenSheetsExist,
+  pushAllToGoogleSheets,
+  pullAllFromGoogleSheets,
+} from '../services/googleSheetsTwoWayService';
+import { getLocalCachedDeliveries } from '../services/deliveryService';
+import {
+  getLocalCachedPayments,
+  getLocalCachedPaymentAllocations,
+  getLocalCachedCustomerAdvances,
+  getLocalCachedSalesReturns,
+  getLocalCachedValueAdjustments,
+} from '../services/paymentService';
+import { getLocalCachedVatInvoices } from '../services/vatInvoiceService';
 
 interface GoogleSheetsSyncModalProps {
   isOpen: boolean;
   onClose: () => void;
   orders: Order[];
   customers?: Customer[];
+  deliveries?: DeliveryRecord[];
+  payments?: PaymentTransaction[];
+  paymentAllocations?: PaymentAllocation[];
+  customerAdvances?: CustomerAdvance[];
+  salesReturns?: SalesReturnRecord[];
+  valueAdjustments?: ValueAdjustmentRecord[];
+  vatInvoices?: VatInvoice[];
+  operatorName?: string;
   onOrdersUpdated: (orders: Order[]) => Promise<void> | void;
   onCustomersUpdated?: (customers: Customer[]) => Promise<void> | void;
   onShowToast: (msg: string) => void;
+  onOpenSyncManager?: () => void;
 }
 
 export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
@@ -56,9 +90,18 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
   onClose,
   orders,
   customers = [],
+  deliveries,
+  payments,
+  paymentAllocations,
+  customerAdvances,
+  salesReturns,
+  valueAdjustments,
+  vatInvoices,
+  operatorName,
   onOrdersUpdated,
   onCustomersUpdated,
   onShowToast,
+  onOpenSyncManager,
 }) => {
   const [currentUser, setCurrentUser] = useState<GoogleUserInfo | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(null);
@@ -134,6 +177,19 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     return () => unsubscribe();
   }, []);
 
+  const buildPools = (overrideOrders?: Order[], overrideCustomers?: Customer[]) => ({
+    customers: overrideCustomers ?? customers,
+    orders: overrideOrders ?? orders,
+    deliveries: deliveries ?? getLocalCachedDeliveries(),
+    payments: payments ?? getLocalCachedPayments(),
+    allocations: paymentAllocations ?? getLocalCachedPaymentAllocations(),
+    advances: customerAdvances ?? getLocalCachedCustomerAdvances(),
+    salesReturns: salesReturns ?? getLocalCachedSalesReturns(),
+    valueAdjustments: valueAdjustments ?? getLocalCachedValueAdjustments(),
+    vatInvoices: vatInvoices ?? getLocalCachedVatInvoices(),
+    operatorName: operatorName || currentUser?.displayName || 'Nhân viên xưởng',
+  });
+
   if (!isOpen) return null;
 
   // Handle Google Sign in
@@ -153,12 +209,14 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
           await fetchMetadata(res.accessToken, cleanId);
           if (localStorage.getItem('garment_pending_sheet_push') === 'true') {
             try {
-              await pushOrdersToSheet(res.accessToken, cleanId, selectedSheetName, orders);
-              localStorage.removeItem('garment_pending_sheet_push');
+              const pushRes = await pushAllToGoogleSheets(res.accessToken, cleanId, buildPools());
+              if (pushRes.errors.length === 0) {
+                localStorage.removeItem('garment_pending_sheet_push');
+              }
               onShowToast(
                 orders.length === 0
-                  ? 'Đã đồng bộ xóa sạch các dòng đơn hàng trên Google Sheet!'
-                  : `Đã tự động đồng bộ ${orders.length} đơn hàng lên Google Sheet!`
+                  ? 'Đã đồng bộ làm mới dữ liệu lên toàn bộ tab Google Sheet!'
+                  : `Đã tự động đồng bộ ${orders.length} đơn hàng & toàn bộ bảng đối soát lên Google Sheet!`
               );
             } catch (pushErr) {
               console.warn('Auto push after sign-in warning:', pushErr);
@@ -240,41 +298,44 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     }
   };
 
-  // Create brand new Google Sheet
+  // Create brand new Google Sheet (full 18 two-way tabs + QuanLyDonHang)
   const handleCreateNewSheet = async () => {
     setIsCreatingNew(true);
     setErrorMessage(null);
     try {
       const token = await getValidToken();
-      const newSheet = await createNewSpreadsheet(token, 'QuanLyDonHang_ThoiTrangThienAn');
-      setSpreadsheetInfo(newSheet);
-      setSheetInput(newSheet.id);
-      setAvailableSheets(newSheet.sheetNames);
-      setSelectedSheetName(newSheet.sheetNames[0] || 'QuanLyDonHang');
-      setSelectedCustomerSheetName(newSheet.sheetNames[1] || 'KhachHang');
+      const newSheet = await createNewSpreadsheet(token, 'QuanLyDonHang_XuongMayArden');
+      await ensureAllArdenSheetsExist(token, newSheet.id);
+      const updatedMeta = await getSpreadsheetMetadata(token, newSheet.id);
 
-      // Automatically push current orders AND customers to newly created sheet
-      await pushOrdersToSheet(token, newSheet.id, newSheet.sheetNames[0], orders);
-      try {
-        await pushCustomersToSheet(token, newSheet.id, customers, newSheet.sheetNames[1]);
-      } catch (custErr) {
-        console.warn('Initial customers push notice:', custErr);
-      }
+      setSpreadsheetInfo(updatedMeta);
+      setSheetInput(updatedMeta.id);
+      setAvailableSheets(updatedMeta.sheetNames);
+      const defaultOrderTab = updatedMeta.sheetNames.includes('QuanLyDonHang')
+        ? 'QuanLyDonHang'
+        : updatedMeta.sheetNames[0] || 'QuanLyDonHang';
+      setSelectedSheetName(defaultOrderTab);
+      setSelectedCustomerSheetName(SHEET_TABS.CUSTOMERS);
 
       const now = new Date().toLocaleString('vi-VN');
       setLastSyncTime(now);
 
       const updatedConfig: SheetSyncConfig = {
-        spreadsheetId: newSheet.id,
-        spreadsheetTitle: newSheet.title,
-        sheetName: newSheet.sheetNames[0] || 'QuanLyDonHang',
-        customerSheetName: newSheet.sheetNames[1] || 'KhachHang',
+        spreadsheetId: updatedMeta.id,
+        spreadsheetTitle: updatedMeta.title,
+        sheetName: defaultOrderTab,
+        customerSheetName: SHEET_TABS.CUSTOMERS,
         autoSync,
         lastSyncedAt: now,
       };
       saveSyncConfig(updatedConfig);
 
-      onShowToast(`Đã tạo mới Google Sheet "${newSheet.title}" gồm 2 trang (Đơn hàng & Khách hàng)!`);
+      const pushRes = await pushAllToGoogleSheets(token, updatedMeta.id, buildPools());
+      localStorage.removeItem('garment_pending_sheet_push');
+
+      onShowToast(
+        `Đã tạo mới "${updatedMeta.title}" và đồng bộ ${pushRes.pushedCount} bản ghi lên ${updatedMeta.sheetNames.length} tab!`
+      );
     } catch (err: any) {
       console.warn('Google Sheets creation warning:', err.message || err);
       setErrorMessage(err.message || 'Không thể tạo mới Google Sheet.');
@@ -294,7 +355,7 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     setShowConfirmPushModal(true);
   };
 
-  // Execute Push to Sheet (Both Orders and Customers)
+  // Execute Push to Sheet (Full 18 two-way tabs + QuanLyDonHang compatibility tab)
   const handleExecutePush = async () => {
     setShowConfirmPushModal(false);
     setIsPushing(true);
@@ -303,21 +364,9 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     try {
       const token = await getValidToken();
       const cleanId = extractSpreadsheetId(sheetInput);
-
-      // 1. Push orders
-      const res = await pushOrdersToSheet(token, cleanId, selectedSheetName, orders);
-
-      // 2. Push customers
-      let resCust = { updatedRows: 0 };
-      try {
-        resCust = await pushCustomersToSheet(token, cleanId, customers, selectedCustomerSheetName);
-      } catch (cErr) {
-        console.warn('Customer push notice:', cErr);
-      }
-
       const now = new Date().toLocaleString('vi-VN');
-      setLastSyncTime(now);
 
+      // Persist chosen config first so pushAllToGoogleSheets also refreshes selectedSheetName (e.g. QuanLyDonHang)
       saveSyncConfig({
         spreadsheetId: cleanId,
         spreadsheetTitle: spreadsheetInfo?.title || 'Google Sheet',
@@ -327,12 +376,30 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
         lastSyncedAt: now,
       });
 
-      localStorage.removeItem('garment_pending_sheet_push');
-      onShowToast(
-        orders.length === 0 && customers.length === 0
-          ? 'Đã xóa sạch toàn bộ dòng trên cả 2 sheet Đơn Hàng & Khách Hàng!'
-          : `Đã đẩy thành công ${res.updatedRows} đơn hàng & ${resCust.updatedRows} khách hàng lên Google Sheet!`
-      );
+      const pushRes = await pushAllToGoogleSheets(token, cleanId, buildPools());
+
+      // Refresh metadata sheetNames in case new two-way tabs were auto-created
+      try {
+        const meta = await getSpreadsheetMetadata(token, cleanId);
+        setSpreadsheetInfo(meta);
+        setAvailableSheets(meta.sheetNames);
+      } catch {
+        // non-fatal
+      }
+
+      setLastSyncTime(now);
+      if (pushRes.errors.length === 0) {
+        localStorage.removeItem('garment_pending_sheet_push');
+        onShowToast(
+          orders.length === 0 && customers.length === 0
+            ? 'Đã đồng bộ làm mới toàn bộ các tab trên Google Sheet!'
+            : `✓ Đã đẩy đồng nhất ${pushRes.pushedCount} bản ghi (${orders.length} đơn, ${customers.length} khách, phiếu giao, phiếu thu, công nợ) lên Google Sheet!`
+        );
+      } else {
+        setErrorMessage(
+          `Đồng bộ hoàn tất một phần (${pushRes.pushedCount} bản ghi), nhưng có ${pushRes.errors.length} lỗi: ${pushRes.errors[0].errorMessage}`
+        );
+      }
     } catch (err: any) {
       console.warn('Google Sheets push warning:', err.message || err);
       setErrorMessage(err.message || 'Lỗi khi cập nhật Google Sheet.');
@@ -341,7 +408,7 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
     }
   };
 
-  // Execute Pull from Sheet (Both Orders and Customers)
+  // Execute Pull from Sheet (Controlled Two-Way Pull preserving items & financial ledgers)
   const handleExecutePull = async () => {
     const cleanId = extractSpreadsheetId(sheetInput);
     if (!cleanId) {
@@ -354,19 +421,107 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
 
     try {
       const token = await getValidToken();
-      
-      // 1. Pull orders
-      const importedOrders = await pullOrdersFromSheet(token, cleanId, selectedSheetName);
-      if (importedOrders.length > 0) {
-        await onOrdersUpdated(importedOrders);
+      const meta = await getSpreadsheetMetadata(token, cleanId);
+      setSpreadsheetInfo(meta);
+      setAvailableSheets(meta.sheetNames);
+
+      const hasTwoWaySchema =
+        meta.sheetNames.includes(SHEET_TABS.ORDERS) ||
+        meta.sheetNames.includes(SHEET_TABS.CUSTOMERS);
+
+      if (hasTwoWaySchema) {
+        const pools = buildPools();
+        const pullRes = await pullAllFromGoogleSheets(token, cleanId, pools);
+
+        if (pullRes.touchedCustomerIds.length > 0 && onCustomersUpdated) {
+          await onCustomersUpdated(pullRes.updatedCustomers);
+        }
+        if (pullRes.touchedOrderIds.length > 0) {
+          await onOrdersUpdated(pullRes.updatedOrders);
+        }
+
+        const now = new Date().toLocaleString('vi-VN');
+        setLastSyncTime(now);
+        saveSyncConfig({
+          spreadsheetId: cleanId,
+          spreadsheetTitle: meta.title || spreadsheetInfo?.title || 'Google Sheet',
+          sheetName: selectedSheetName,
+          customerSheetName: selectedCustomerSheetName,
+          autoSync,
+          lastSyncedAt: now,
+        });
+
+        if (pullRes.conflicts.length > 0 || pullRes.errors.length > 0) {
+          setErrorMessage(
+            `Đã kéo ${pullRes.pulledCount} bản ghi hợp lệ. Phát hiện ${pullRes.conflicts.length} xung đột & ${pullRes.errors.length} cảnh báo (xem chi tiết tại Trung tâm Đồng bộ 18 Tab).`
+          );
+          onShowToast(
+            `⚠️ Kéo ${pullRes.pulledCount} bản ghi — có ${pullRes.conflicts.length} xung đột / ${pullRes.errors.length} cảnh báo.`
+          );
+        } else {
+          onShowToast(
+            `✓ Đã kiểm tra & đồng bộ ${pullRes.pulledCount} cập nhật hợp lệ từ Google Sheet về Web App!`
+          );
+        }
+        return;
       }
 
-      // 2. Pull customers
+      // Safe non-destructive fallback for legacy-only spreadsheets (preserves multi-item & payment ledgers)
+      const importedOrders = await pullOrdersFromSheet(token, cleanId, selectedSheetName);
+      if (importedOrders.length > 0) {
+        const existingMap = new Map<string, Order>(orders.map((o) => [o.id, o]));
+        const safeMerged: Order[] = orders.map((e) => ({ ...e }));
+        const seen = new Set<string>();
+        for (const imp of importedOrders) {
+          seen.add(imp.id);
+          const existing = existingMap.get(imp.id);
+          if (existing) {
+            const idx = safeMerged.findIndex((x) => x.id === imp.id);
+            if (idx >= 0) {
+              safeMerged[idx] = {
+                ...existing,
+                customerName: imp.customerName || existing.customerName,
+                customerCode: imp.customerCode || existing.customerCode,
+                productName: imp.productName || existing.productName,
+                dueDate: imp.dueDate || existing.dueDate,
+                notes: imp.notes ?? existing.notes,
+              };
+            }
+          } else {
+            safeMerged.unshift(imp);
+          }
+        }
+        await onOrdersUpdated(safeMerged);
+      }
+
       let importedCusts: Customer[] = [];
       try {
         importedCusts = await pullCustomersFromSheet(token, cleanId, selectedCustomerSheetName);
         if (importedCusts.length > 0 && onCustomersUpdated) {
-          await onCustomersUpdated(importedCusts);
+          const existingCustMap = new Map<string, Customer>(customers.map((c) => [c.id, c]));
+          const mergedCusts = [...customers];
+          for (const ic of importedCusts) {
+            const ec = existingCustMap.get(ic.id);
+            if (ec) {
+              const idx = mergedCusts.findIndex((c) => c.id === ic.id);
+              if (idx >= 0) {
+                mergedCusts[idx] = {
+                  ...ec,
+                  name: ic.name || ec.name,
+                  phone: ic.phone || ec.phone,
+                  address: ic.address || ec.address,
+                  email: ic.email || ec.email,
+                  contactPerson: ic.contactPerson || ec.contactPerson,
+                  companyName: ic.companyName || ec.companyName,
+                  taxCode: ic.taxCode || ec.taxCode,
+                  notes: ic.notes ?? ec.notes,
+                };
+              }
+            } else {
+              mergedCusts.unshift(ic);
+            }
+          }
+          await onCustomersUpdated(mergedCusts);
         }
       } catch (cErr) {
         console.warn('Pull customers notice:', cErr);
@@ -374,17 +529,18 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
 
       const now = new Date().toLocaleString('vi-VN');
       setLastSyncTime(now);
-
       saveSyncConfig({
         spreadsheetId: cleanId,
-        spreadsheetTitle: spreadsheetInfo?.title || 'Google Sheet',
+        spreadsheetTitle: meta.title || spreadsheetInfo?.title || 'Google Sheet',
         sheetName: selectedSheetName,
         customerSheetName: selectedCustomerSheetName,
         autoSync,
         lastSyncedAt: now,
       });
 
-      onShowToast(`Đã đồng bộ thành công ${importedOrders.length} đơn hàng & ${importedCusts.length} khách hàng từ Google Sheet về Web App!`);
+      onShowToast(
+        `Đã đồng bộ an toàn ${importedOrders.length} đơn hàng & ${importedCusts.length} khách hàng từ Google Sheet về Web App!`
+      );
     } catch (err: any) {
       console.warn('Google Sheets pull warning:', err.message || err);
       setErrorMessage(err.message || 'Lỗi khi tải dữ liệu từ Google Sheet.');
@@ -840,12 +996,12 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
             <div className="bg-amber-50/80 border border-amber-200/90 rounded-xl p-3 text-xs text-amber-900 space-y-1">
               <p className="font-bold flex items-center gap-1.5 text-amber-950">
                 <HelpCircle className="w-4 h-4 text-amber-600 shrink-0" />
-                <span>Cơ chế đồng bộ song song cả 2 sheet Đơn Hàng & Khách Hàng:</span>
+                <span>Cơ chế đồng bộ chuẩn hóa 2 chiều (18 Tab + {selectedSheetName}):</span>
               </p>
               <ul className="list-disc list-inside space-y-0.5 text-[11px] text-amber-900/90 pl-1 leading-relaxed">
-                <li><strong>Sửa trên Web App ➔ Google Sheet:</strong> Hệ thống tự động ghi lên cả 2 sheet (Đơn hàng & Khách hàng).</li>
-                <li><strong>Sửa trực tiếp trên file Google Sheet:</strong> Bấm nút <strong>[Tải Dữ Liệu Từ Sheet Về App]</strong> bên dưới để nạp cả đơn hàng lẫn khách hàng về app.</li>
-                <li><strong>Làm mới / Xóa sạch:</strong> Bấm nút <strong>[Xóa Sạch Dữ Liệu Trên Google Sheet]</strong> bên dưới để dọn sạch toàn bộ dòng trên file Google Sheet.</li>
+                <li><strong>Đẩy lên Google Sheet (Push):</strong> Đồng bộ toàn bộ Đơn hàng, Khách hàng, Phiếu giao, Phiếu thu, Phân bổ, Tiền đặt trước ADV, Hóa đơn VAT & Đối soát công nợ.</li>
+                <li><strong>Tải về Web App (Pull có kiểm soát):</strong> Bảo vệ mặt hàng chi tiết & giao dịch tài chính đã khóa, phát hiện xung đột phiên bản trước khi cập nhật App.</li>
+                <li><strong>Làm mới / Xóa sạch:</strong> Bấm nút <strong>[Xóa trắng Google Sheet]</strong> bên dưới để dọn sạch các dòng trên 2 trang tương thích.</li>
               </ul>
             </div>
 
@@ -975,18 +1131,33 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
         </div>
 
         {/* Footer */}
-        <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+        <div className="px-6 py-4 bg-slate-50 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
           <div className="flex items-center gap-1.5">
             <ShieldCheck className="w-4 h-4 text-emerald-600" />
             <span>Kết nối bảo mật trực tiếp qua Google OAuth API</span>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-100 font-semibold transition-colors"
-          >
-            Đóng
-          </button>
+          <div className="flex items-center gap-2">
+            {onOpenSyncManager && (
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenSyncManager();
+                }}
+                className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold transition-colors cursor-pointer flex items-center gap-1.5"
+              >
+                <RefreshCw className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Mở Trung tâm Đồng bộ 18 Tab</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-4 py-2 rounded-xl border border-slate-200 text-slate-700 hover:bg-slate-100 font-semibold transition-colors"
+            >
+              Đóng
+            </button>
+          </div>
         </div>
       </div>
 
@@ -1003,9 +1174,10 @@ export const GoogleSheetsSyncModal: React.FC<GoogleSheetsSyncModalProps> = ({
                   Xác nhận cập nhật dữ liệu lên Google Sheet
                 </h3>
                 <p className="text-xs text-slate-600 mt-1 leading-relaxed">
-                  Thao tác này sẽ ghi đè và cập nhật toàn bộ{' '}
-                  <span className="font-bold text-slate-900">{orders.length} đơn hàng</span> (tab <span className="font-mono text-emerald-700 font-semibold">{selectedSheetName}</span>) và{' '}
-                  <span className="font-bold text-slate-900">{customers.length} khách hàng</span> (tab <span className="font-mono text-emerald-700 font-semibold">{selectedCustomerSheetName}</span>) từ Web App lên bảng tính{' '}
+                  Thao tác này sẽ cập nhật đồng nhất toàn bộ 18 tab nghiệp vụ & trang{' '}
+                  <span className="font-mono text-emerald-700 font-semibold">{selectedSheetName}</span> ({' '}
+                  <span className="font-bold text-slate-900">{orders.length} đơn hàng</span>,{' '}
+                  <span className="font-bold text-slate-900">{customers.length} khách hàng</span>, phiếu giao, phiếu thu, phân bổ & công nợ đối soát) lên bảng tính{' '}
                   <span className="font-bold text-slate-900">
                     "{spreadsheetInfo?.title || 'Google Sheet'}"
                   </span>.

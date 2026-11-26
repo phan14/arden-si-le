@@ -13,7 +13,46 @@ service cloud.firestore {
     match /contracts/{contractId} {
       allow read, write: if true;
     }
+    match /payments/{paymentId} {
+      allow read, write: if true;
+    }
+    match /vat_invoices/{invoiceId} {
+      allow read, write: if true;
+    }
+    match /deliveries/{deliveryId} {
+      allow read, write: if true;
+    }
+    match /payment_allocations/{allocationId} {
+      allow read, write: if true;
+    }
+    match /customer_advances/{advanceId} {
+      allow read, write: if true;
+    }
+    match /sales_returns/{returnId} {
+      allow read, write: if true;
+    }
+    match /value_adjustments/{adjustmentId} {
+      allow read, write: if true;
+    }
     match /settings/{settingId} {
+      allow read, write: if true;
+    }
+    match /sync_logs/{logId} {
+      allow read, write: if true;
+    }
+    match /sync_queue/{queueId} {
+      allow read, write: if true;
+    }
+    match /sync_errors/{errorId} {
+      allow read, write: if true;
+    }
+    match /sync_conflicts/{conflictId} {
+      allow read, write: if true;
+    }
+    match /data_audit/{auditId} {
+      allow read, write: if true;
+    }
+    match /data_versions/{versionId} {
       allow read, write: if true;
     }
     match /{document=**} {
