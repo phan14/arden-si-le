@@ -29,6 +29,7 @@ import {
 } from 'lucide-react';
 import {
   Customer,
+  CustomerAdvance,
   Order,
   CustomerProduct,
   PaymentTransaction,
@@ -54,6 +55,7 @@ interface CustomersViewProps {
   customers: Customer[];
   orders: Order[];
   payments?: PaymentTransaction[];
+  customerAdvances?: CustomerAdvance[];
   canDeleteCustomer?: boolean;
   onSaveCustomer: (customer: Customer) => Promise<void>;
   onDeleteCustomer: (customerId: string) => Promise<void>;
@@ -72,6 +74,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
   customers,
   orders,
   payments = [],
+  customerAdvances = [],
   canDeleteCustomer = true,
   onSaveCustomer,
   onDeleteCustomer,
@@ -242,7 +245,16 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
       let totalPaymentWithVat = 0;
       let totalPaid = 0;
       let currentDebt = 0;
-      let advanceBalance = 0;
+      const advanceBalance = customerAdvances
+        .filter((advance) => {
+          if (advance.status !== 'Còn dư' || (advance.remainingAmount || 0) <= 0) return false;
+          const advanceCode = normalizeCustomerCode(advance.customerCode);
+          const advanceName = (advance.customerName || '').trim().toLowerCase();
+          return targetNormCode
+            ? advanceCode === targetNormCode || (!advanceCode && Boolean(targetName) && advanceName === targetName)
+            : Boolean(targetName) && advanceName === targetName;
+        })
+        .reduce((sum, advance) => sum + (Number(advance.remainingAmount) || 0), 0);
       const unpaidOrders: Order[] = [];
 
       for (const o of custOrders) {
@@ -258,7 +270,6 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
         totalPaid += Number(o.paidAmount ?? o.deposit ?? 0);
         const remDebt = Number(o.remainingDebt) || 0;
         currentDebt += remDebt;
-        advanceBalance += Number(o.advanceAmount) || 0;
         if (remDebt > 0) unpaidOrders.push(o);
       }
 
@@ -280,7 +291,7 @@ export const CustomersView: React.FC<CustomersViewProps> = ({
     }
 
     return map;
-  }, [customers, orders]);
+  }, [customers, orders, customerAdvances]);
 
   // Filtered & sorted customer list
   const filteredCustomers = useMemo(() => {

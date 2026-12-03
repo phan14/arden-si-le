@@ -54,6 +54,7 @@ interface PaymentModalProps {
     allocationMode: 'FIFO' | 'MANUAL';
     allocations: Array<{ deliveryId: string; allocatedAmount: number }>;
     targetDepositOrderId?: string;
+    idempotencyKey?: string;
   }) => Promise<void>;
   onApplyCustomerAdvance?: (payload: {
     advanceId: string;
@@ -335,6 +336,11 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
     }
 
     const isoPaidAt = paidAt ? new Date(paidAt).toISOString() : new Date().toISOString();
+    const allocationFingerprint = effectiveAllocations
+      .filter((a) => a.allocatedAmount > 0)
+      .sort((a, b) => a.deliveryId.localeCompare(b.deliveryId))
+      .map((a) => `${a.deliveryId}:${a.allocatedAmount}`)
+      .join('|');
     setIsSaving(true);
     try {
       await onConfirmAllocatedPayment({
@@ -354,6 +360,8 @@ export const PaymentModal: React.FC<PaymentModalProps> = ({
           paymentIntent === 'order_deposit'
             ? selectedDepositOrderId || order?.id
             : undefined,
+        // Remains unchanged when the same form submission is retried after a timeout.
+        idempotencyKey: `PAY-${displayCustomerCode}-${amount}-${isoPaidAt}-${paymentIntent}-${allocationFingerprint}`,
       });
       onClose();
     } catch (err: any) {

@@ -6,7 +6,7 @@ import {
   getDocs,
   writeBatch,
 } from 'firebase/firestore';
-import { db } from '../firebase';
+import { db, testConnection } from '../firebase';
 import {
   Customer,
   CustomerAdvance,
@@ -30,6 +30,14 @@ import {
 
 export const DELIVERIES_CACHE_KEY = 'garment_deliveries_cache_v1';
 const DELIVERIES_COLLECTION = 'deliveries';
+
+async function assertOnlineForDeliveryDebtMutation(action: string) {
+  if (isNavigatorOffline() || !(await testConnection())) {
+    throw new Error(
+      `Không thể ${action} khi đang offline. Vui lòng kết nối mạng và làm mới dữ liệu trước khi thao tác để tránh lệch công nợ.`
+    );
+  }
+}
 
 export function getLocalCachedDeliveries(): DeliveryRecord[] {
   try {
@@ -158,6 +166,7 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
   advances: any[];
   deduplicated?: boolean;
 }> {
+  await assertOnlineForDeliveryDebtMutation('lập phiếu giao hàng');
   const existingDeliveries = input.deliveriesPool
     ? [...input.deliveriesPool]
     : getLocalCachedDeliveries();
@@ -546,6 +555,7 @@ export async function adjustOrVoidDeliveryBatch(input: {
   advances: CustomerAdvance[];
   surplusAdvance?: CustomerAdvance;
 }> {
+  await assertOnlineForDeliveryDebtMutation(input.mode === 'void' ? 'hủy phiếu giao hàng' : 'điều chỉnh phiếu giao hàng');
   const allDeliveries = getLocalCachedDeliveries();
   const targetIdx = allDeliveries.findIndex((d) => d.id === input.deliveryId);
   if (targetIdx < 0) throw new Error(`Không tìm thấy phiếu giao ${input.deliveryId}.`);

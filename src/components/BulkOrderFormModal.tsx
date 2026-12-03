@@ -81,13 +81,9 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
     return extractCustomersFromOrders(existingOrders, customers);
   }, [existingOrders, customers]);
 
-  const [onlyWholesaleCustomers, setOnlyWholesaleCustomers] = useState(true);
-
   const visibleCustomers = useMemo(() => {
-    if (!onlyWholesaleCustomers) return effectiveCustomers;
-    const wholesale = effectiveCustomers.filter((c) => c.customerType !== 'Khách Lẻ');
-    return wholesale.length > 0 ? wholesale : effectiveCustomers;
-  }, [effectiveCustomers, onlyWholesaleCustomers]);
+    return effectiveCustomers.filter((c) => c.customerType !== 'Khách Lẻ');
+  }, [effectiveCustomers]);
 
   const sheetMeta = useMemo(() => {
     return getSheetDistinctMetadata(existingOrders);
@@ -331,6 +327,11 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
     e.preventDefault();
     setFormError(null);
 
+    if (!currentCustomer) {
+      setFormError('Chưa có khách sỉ để tạo lô đơn. Hãy tạo hoặc chọn một khách sỉ trước.');
+      return;
+    }
+
     for (let i = 0; i < rows.length; i++) {
       const r = rows[i];
       if (!r.productName.trim()) {
@@ -383,6 +384,7 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
             amount: totalPaid,
             method: paymentMethod,
             paidAt: isoPaidAt,
+            idempotencyKey: `BATCH-CREATE-${ordId}-${totalPaid}-${paidAt || 'now'}`,
             note:
               paymentNote.trim() ||
               (paymentMode === 'full'
@@ -467,6 +469,7 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
             amount: linePaid,
             method: paymentMethod,
             paidAt: isoPaidAt,
+            idempotencyKey: `BATCH-CREATE-${r.id.trim()}-${linePaid}-${paidAt || 'now'}`,
             note:
               paymentNote.trim() ||
               (paymentMode === 'full' ? 'Thanh toán đủ khi tạo lô đơn' : `Đặt cọc ${depositPercent}% khi tạo lô đơn`),
@@ -574,15 +577,9 @@ export const BulkOrderFormModal: React.FC<BulkOrderFormModalProps> = ({
                 <Building2 className="w-4 h-4 text-blue-600" />
                 1. Thông Tin Khách Hàng & Tiến Độ
               </h4>
-              <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={onlyWholesaleCustomers}
-                  onChange={(e) => setOnlyWholesaleCustomers(e.target.checked)}
-                  className="rounded text-blue-600"
-                />
-                Chỉ lọc Khách Sỉ
-              </label>
+              <span className="text-[11px] font-semibold text-blue-700 bg-blue-50 border border-blue-200 rounded-lg px-2 py-1">
+                Chỉ áp dụng cho khách sỉ
+              </span>
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-6 gap-3">

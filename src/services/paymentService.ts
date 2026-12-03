@@ -6,8 +6,9 @@ import {
   onSnapshot,
   getDocs,
   writeBatch,
+  runTransaction,
 } from 'firebase/firestore';
-import { db } from '../firebase';
+import { db, testConnection } from '../firebase';
 import {
   CustomerAdvance,
   DeliveryRecord,
@@ -48,12 +49,114 @@ const SALES_RETURNS_COLLECTION = 'sales_returns';
 export const PAYMENTS_CACHE_KEY = 'garment_payments_cache_v1';
 const PAYMENTS_BOOTSTRAPPED_KEY = 'garment_payments_bootstrapped_v1';
 const PAYMENTS_COLLECTION = 'payments';
+const PAYMENT_IDEMPOTENCY_COLLECTION = 'payment_idempotency';
 
 export const ALLOCATIONS_CACHE_KEY = 'garment_payment_allocations_cache_v1';
 const ALLOCATIONS_COLLECTION = 'payment_allocations';
 
 export const ADVANCES_CACHE_KEY = 'garment_customer_advances_cache_v1';
 const ADVANCES_COLLECTION = 'customer_advances';
+
+async function assertOnlineForFinancialMutation(action: string) {
+  if (isNavigatorOffline() || !(await testConnection())) {
+    throw new Error(
+      `Không thể ${action} khi đang offline. Vui lòng kết nối mạng và làm mới dữ liệu trước khi thao tác để tránh lệch công nợ.`
+    );
+  }
+}
+
+type PaymentIdempotencyClaim = {
+  key: string;
+  ownerToken: string;
+};
+
+/**
+ * Reserves a receipt key in Firestore before mutating debt records.  The local
+ * cache check is useful for a double-click in one browser, but cannot protect
+ * against two cashiers working on different devices.  This small transaction
+ * gives a key exactly one active owner across all online clients.
+ */
+async function claimPaymentIdempotency(
+  idempotencyKey: string | undefined
+): Promise<PaymentIdempotencyClaim | undefined> {
+  if (!idempotencyKey || isNavigatorOffline()) return undefined;
+
+  const key = idempotencyKey.trim();
+  if (!key) return undefined;
+
+  const ownerToken = `LOCK-${Date.now()}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
+  const now = new Date().toISOString();
+  const lockRef = doc(db, PAYMENT_IDEMPOTENCY_COLLECTION, encodeURIComponent(key));
+
+  try {
+    const result = await runTransaction(db, async (transaction) => {
+      const existing = await transaction.get(lockRef);
+      if (existing.exists()) {
+        const data = existing.data() as { status?: string; claimedAt?: string };
+        const claimedAt = Date.parse(data.claimedAt || '');
+        const isStaleProcessing =
+          data.status === 'processing' &&
+          !Number.isNaN(claimedAt) &&
+          Date.now() - claimedAt > 5 * 60 * 1000;
+
+        if (!isStaleProcessing && data.status !== 'failed') {
+          return { alreadyClaimed: true };
+        }
+      }
+
+      transaction.set(lockRef, {
+        idempotencyKey: key,
+        status: 'processing',
+        ownerToken,
+        claimedAt: now,
+        updatedAt: now,
+      });
+      return { alreadyClaimed: false };
+    });
+
+    if (result.alreadyClaimed) {
+      throw new Error(
+        'Giao dịch thu tiền này đã được một thiết bị khác ghi nhận hoặc đang xử lý. Vui lòng làm mới dữ liệu trước khi thao tác lại.'
+      );
+    }
+    return { key, ownerToken };
+  } catch (err: any) {
+    if (err instanceof Error && err.message.includes('Giao dịch thu tiền này')) {
+      throw err;
+    }
+    throw new Error(
+      `Chưa thể khóa an toàn giao dịch thu tiền trên máy chủ: ${err?.message || 'lỗi kết nối'}. Hệ thống chưa ghi nhận khoản thu này.`
+    );
+  }
+}
+
+async function completePaymentIdempotency(
+  claim: PaymentIdempotencyClaim | undefined,
+  paymentId: string
+): Promise<void> {
+  if (!claim) return;
+  const lockRef = doc(db, PAYMENT_IDEMPOTENCY_COLLECTION, encodeURIComponent(claim.key));
+  try {
+    await runTransaction(db, async (transaction) => {
+      const existing = await transaction.get(lockRef);
+      if (!existing.exists() || existing.data().ownerToken !== claim.ownerToken) return;
+      transaction.set(
+        lockRef,
+        {
+          status: 'completed',
+          paymentId,
+          completedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    });
+  } catch (err) {
+    // The receipt itself has been persisted. Keep the reservation in place so
+    // a retry cannot create a second receipt while Firestore recovers.
+    console.warn('Could not finalize payment idempotency reservation:', err);
+  }
+}
 
 async function persistDocSafe(
   collectionName: string,
@@ -459,10 +562,18 @@ export async function recordAllocatedPayment(input: RecordAllocatedPaymentInput)
   orders: Order[];
   deduplicated?: boolean;
 }> {
+  await assertOnlineForFinancialMutation('ghi nhận thu tiền');
+  const idempotencyKey =
+    input.idempotencyKey?.trim() ||
+    `PAY-${input.customerCode}-${Math.round(Number(input.receivedAmount) || 0)}-${input.paidAt}-${input.allocationMode}-${input.allocations
+      .filter((a) => Number(a.allocatedAmount) > 0)
+      .sort((a, b) => a.deliveryId.localeCompare(b.deliveryId))
+      .map((a) => `${a.deliveryId}:${Math.round(Number(a.allocatedAmount) || 0)}`)
+      .join('|')}`;
   const existingPayments = getLocalCachedPayments();
-  if (input.idempotencyKey) {
+  if (idempotencyKey) {
     const dupTx = existingPayments.find(
-      (p) => !p.isReversed && p.idempotencyKey === input.idempotencyKey
+      (p) => !p.isReversed && p.idempotencyKey === idempotencyKey
     );
     if (dupTx) {
       return {
@@ -525,6 +636,7 @@ export async function recordAllocatedPayment(input: RecordAllocatedPaymentInput)
   const now = new Date().toISOString();
   const unallocatedAmount = Math.max(0, receivedAmount - totalAllocated);
   const txId = `PAY-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  const idempotencyClaim = await claimPaymentIdempotency(idempotencyKey);
 
   const createdAllocations: PaymentAllocation[] = [];
   const touchedDeliveryIds: string[] = [];
@@ -657,7 +769,7 @@ export async function recordAllocatedPayment(input: RecordAllocatedPaymentInput)
     role: input.role,
     note: input.note?.trim() || undefined,
     kind: totalAllocated === 0 ? 'deposit' : 'payment',
-    idempotencyKey: input.idempotencyKey,
+    idempotencyKey,
     createdAt: now,
   };
 
@@ -689,6 +801,7 @@ export async function recordAllocatedPayment(input: RecordAllocatedPaymentInput)
     .filter(Boolean) as Order[];
   const mergedOrders = allOrders.map((o) => orderMap.get(o.id) || o);
   const persistedOrders = await upsertOrdersToFirestore(touchedOrdersList, mergedOrders);
+  await completePaymentIdempotency(idempotencyClaim, tx.id);
 
   return {
     payment: tx,
@@ -722,6 +835,7 @@ export async function applyCustomerAdvanceToDeliveries(input: {
   deliveries: DeliveryRecord[];
   orders: Order[];
 }> {
+  await assertOnlineForFinancialMutation('cấn trừ tiền trả trước');
   const allAdvances = input.advancesPool
     ? [...input.advancesPool]
     : getLocalCachedCustomerAdvances();
@@ -972,10 +1086,14 @@ export async function recordOrderPayment(input: RecordPaymentInput): Promise<{
   deliveries: DeliveryRecord[];
   deduplicated?: boolean;
 }> {
+  await assertOnlineForFinancialMutation('ghi nhận thu tiền');
   const { order, method, paidAt, confirmedBy, role, note } = input;
-  if (input.idempotencyKey) {
+  const idempotencyKey =
+    input.idempotencyKey?.trim() ||
+    `PAY-${order.id}-${Math.round(Number(input.amount) || 0)}-${paidAt}-${method}`;
+  if (idempotencyKey) {
     const existingPayments = getLocalCachedPayments();
-    const dup = existingPayments.find((p) => !p.isReversed && p.idempotencyKey === input.idempotencyKey);
+    const dup = existingPayments.find((p) => !p.isReversed && p.idempotencyKey === idempotencyKey);
     if (dup) {
       return {
         payments: existingPayments,
@@ -1012,6 +1130,7 @@ export async function recordOrderPayment(input: RecordPaymentInput): Promise<{
       role,
       note,
       allocationMode: 'FIFO',
+      idempotencyKey,
       allocations: fifo.suggestions
         .filter((s) => s.allocatedAmount > 0)
         .map((s) => ({ deliveryId: s.deliveryId, allocatedAmount: s.allocatedAmount })),
@@ -1041,6 +1160,7 @@ export async function recordOrderPayment(input: RecordPaymentInput): Promise<{
 
   const now = new Date().toISOString();
   const txId = `PAY-${Date.now()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+  const idempotencyClaim = await claimPaymentIdempotency(idempotencyKey);
   const isPreDelivery = (updatedOrder.deliveredQty || 0) <= 0;
 
   const tx: PaymentTransaction = {
@@ -1062,6 +1182,7 @@ export async function recordOrderPayment(input: RecordPaymentInput): Promise<{
     role,
     note: note?.trim() || undefined,
     kind: input.kind || (isPreDelivery ? 'deposit' : 'payment'),
+    idempotencyKey,
     createdAt: now,
   };
 
@@ -1102,6 +1223,7 @@ export async function recordOrderPayment(input: RecordPaymentInput): Promise<{
     ? cachedOrders.map((o) => (o.id === updatedOrder.id ? updatedOrder : o))
     : [updatedOrder, ...cachedOrders];
   const orders = await upsertOrdersToFirestore([updatedOrder], nextOrdersList);
+  await completePaymentIdempotency(idempotencyClaim, tx.id);
   return {
     payments: nextPayments,
     updatedOrder,
@@ -1122,6 +1244,7 @@ export async function recordBatchPayments(
     role: UserRole;
     note?: string;
     kind?: 'payment' | 'deposit' | 'adjustment';
+    idempotencyKey?: string;
   }>,
   ordersPool?: Order[]
 ): Promise<{
@@ -1151,6 +1274,7 @@ export async function recordBatchPayments(
       role: item.role,
       note: item.note,
       kind: item.kind,
+      idempotencyKey: item.idempotencyKey,
     });
     latestOrders = res.orders;
     latestPayments = res.payments;
@@ -1479,6 +1603,7 @@ export async function reversePaymentTransaction(input: {
   deliveries: DeliveryRecord[];
   orders: Order[];
 }> {
+  await assertOnlineForFinancialMutation('hủy giao dịch thu tiền');
   const payments = getLocalCachedPayments();
   const targetTx = payments.find((p) => p.id === input.paymentId);
   if (!targetTx) throw new Error('Không tìm thấy giao dịch thanh toán cần điều chỉnh.');
@@ -1764,6 +1889,7 @@ export async function recordSalesReturn(input: {
   advances: CustomerAdvance[];
   payments: PaymentTransaction[];
 }> {
+  await assertOnlineForFinancialMutation('ghi nhận trả hàng');
   const cleanLines = input.lines
     .map((l) => ({ ...l, returnQty: Math.round(Number(l.returnQty) || 0) }))
     .filter((l) => l.returnQty > 0);
@@ -2054,6 +2180,7 @@ export async function cancelOrderSafely(input: {
   advances: CustomerAdvance[];
   payments: PaymentTransaction[];
 }> {
+  await assertOnlineForFinancialMutation('hủy đơn hàng');
   const allOrders = getLocalCachedOrders();
   const targetOrd = allOrders.find((o) => o.id === input.orderId);
   if (!targetOrd) throw new Error(`Không tìm thấy đơn hàng ${input.orderId}.`);
@@ -2342,6 +2469,7 @@ export async function recordValueAdjustment(input: {
   advances: CustomerAdvance[];
   surplusAdvance?: CustomerAdvance;
 }> {
+  await assertOnlineForFinancialMutation('điều chỉnh giá trị công nợ');
   const delta = Math.round(Number(input.amountDelta) || 0);
   if (delta === 0) throw new Error('Số tiền điều chỉnh phải khác 0.');
 
@@ -2492,6 +2620,7 @@ export async function transferOrderCredit(input: {
   advances: CustomerAdvance[];
   allocations: PaymentAllocation[];
 }> {
+  await assertOnlineForFinancialMutation('chuyển tiền cọc giữa các đơn');
   const transferAmt = Math.round(Number(input.amount) || 0);
   if (transferAmt <= 0) throw new Error('Số tiền luân chuyển phải lớn hơn 0.');
   if (input.sourceOrderId === input.targetOrderId) {

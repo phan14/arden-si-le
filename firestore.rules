@@ -16,6 +16,11 @@ service cloud.firestore {
     match /payments/{paymentId} {
       allow read, write: if true;
     }
+    // Receipt idempotency reservations are created in a Firestore transaction
+    // before any debt-changing payment is recorded.
+    match /payment_idempotency/{idempotencyKey} {
+      allow read, write: if true;
+    }
     match /vat_invoices/{invoiceId} {
       allow read, write: if true;
     }

@@ -201,6 +201,65 @@ export default function App() {
     setTimeout(() => setToastMessage(null), 3000);
   };
 
+  /**
+   * New orders are a credit commitment even before delivery.  Keep this check at
+   * the application boundary so every create flow (single, bulk, quotation)
+   * follows the same rule.
+   */
+  const assertCanCreateOrders = (
+    newOrders: Order[],
+    initialPayments: Array<{ orderId: string; amount: number }> = []
+  ) => {
+    const normalizedIds = newOrders.map((o) => o.id.trim());
+    if (normalizedIds.some((id) => !id)) {
+      throw new Error('Mã đơn không hợp lệ. Vui lòng tạo lại đơn để hệ thống cấp mã mới.');
+    }
+    if (new Set(normalizedIds).size !== normalizedIds.length) {
+      throw new Error('Có mã đơn bị lặp trong cùng lần lưu. Hệ thống đã chặn để tránh ghi đè dữ liệu.');
+    }
+
+    const existingOrders = getLocalCachedOrders();
+    const duplicateId = normalizedIds.find((id) => existingOrders.some((o) => o.id === id));
+    if (duplicateId) {
+      throw new Error(`Mã đơn #${duplicateId} đã tồn tại. Hệ thống đã chặn để tránh ghi đè đơn cũ.`);
+    }
+
+    const paymentsByOrder = new Map<string, number>();
+    initialPayments.forEach((p) => {
+      paymentsByOrder.set(p.orderId, (paymentsByOrder.get(p.orderId) || 0) + Math.max(0, Number(p.amount) || 0));
+    });
+
+    const customersById = new Map(
+      [...getLocalCachedCustomers(), ...customers].map((customer) => [customer.id, customer])
+    );
+    const customerCodes = Array.from(new Set(newOrders.map((o) => o.customerCode)));
+    for (const customerCode of customerCodes) {
+      const customer = customersById.get(customerCode);
+      const creditLimit = Number(customer?.creditLimit) || 0;
+      if (!customer || customer.customerType === 'Khách Lẻ' || creditLimit <= 0) continue;
+
+      const currentDebt = existingOrders
+        .filter((o) => o.customerCode === customerCode && o.inputStatus !== 'Đã hủy')
+        .reduce((sum, o) => sum + Math.max(0, Number(o.remainingDebt) || 0), 0);
+      const newExposure = newOrders
+        .filter((o) => o.customerCode === customerCode)
+        .reduce(
+          (sum, o) =>
+            sum + Math.max(0, Number(o.estimatedTotalWithVat ?? o.totalWithVat) || 0) -
+              Math.min(
+                Math.max(0, Number(o.estimatedTotalWithVat ?? o.totalWithVat) || 0),
+                paymentsByOrder.get(o.id) || 0
+              ),
+          0
+        );
+      if (currentDebt + newExposure > creditLimit) {
+        throw new Error(
+          `Khách ${customer.name} sẽ vượt hạn mức công nợ: nợ hiện tại ${currentDebt.toLocaleString('vi-VN')}đ + giá trị chưa cọc ${newExposure.toLocaleString('vi-VN')}đ > hạn mức ${creditLimit.toLocaleString('vi-VN')}đ.`
+        );
+      }
+    }
+  };
+
   // Simple Bill Modal state
   const [isBillModalOpen, setIsBillModalOpen] = useState(false);
   const [billOrder, setBillOrder] = useState<Order | null>(null);
@@ -792,8 +851,15 @@ export default function App() {
     const now = new Date().toISOString();
     const orderWithTime = { ...order, updatedAt: now };
 
+    if (!orderToEdit) {
+      assertCanCreateOrders(
+        [orderWithTime],
+        initialPayment ? [{ orderId: orderWithTime.id, amount: initialPayment.amount }] : []
+      );
+    }
+
     // 1. Save order locally & update React state immediately
-    let updatedList = await saveOrder(orderWithTime);
+    let updatedList = await saveOrder(orderWithTime, { createOnly: !orderToEdit });
 
     // 2. If user recorded an actual immediate payment/deposit on creation, append immutable PaymentTransaction
     if (initialPayment && initialPayment.amount > 0) {
@@ -806,6 +872,7 @@ export default function App() {
         confirmedBy: operator.name,
         role: operator.role,
         note: initialPayment.note,
+        idempotencyKey: initialPayment.idempotencyKey,
       });
       setPayments(res.payments);
       setPaymentAllocations(res.allocations);
@@ -848,6 +915,7 @@ export default function App() {
     paymentEntries?: Array<{ orderId: string } & InitialOrderPaymentPayload>
   ) => {
     const now = new Date().toISOString();
+    assertCanCreateOrders(updatedBatch, paymentEntries || []);
     const currentList = [...getLocalCachedOrders()];
     const touchedWithTime: Order[] = [];
     for (const ord of updatedBatch) {
@@ -860,7 +928,7 @@ export default function App() {
         currentList.unshift(orderWithTime);
       }
     }
-    let savedOrders = await upsertOrdersToFirestore(touchedWithTime, currentList);
+    let savedOrders = await upsertOrdersToFirestore(touchedWithTime, currentList, { createOnly: true });
 
     if (paymentEntries && paymentEntries.length > 0) {
       const res = await recordBatchPayments(
@@ -992,6 +1060,7 @@ export default function App() {
     allocationMode: 'FIFO' | 'MANUAL';
     allocations: Array<{ deliveryId: string; allocatedAmount: number }>;
     targetDepositOrderId?: string;
+    idempotencyKey?: string;
   }) => {
     const res = await recordAllocatedPayment({
       ...payload,
@@ -1067,6 +1136,7 @@ export default function App() {
       confirmedBy: operator.name,
       role: operator.role,
       note: payload.note,
+      idempotencyKey: `PAY-${payload.order.id}-${Math.round(payload.amount)}-${payload.paidAt}-${payload.method}`,
     });
     setPayments(res.payments);
     setPaymentAllocations(res.allocations);
@@ -1092,6 +1162,7 @@ export default function App() {
         ...e,
         confirmedBy: operator.name,
         role: operator.role,
+        idempotencyKey: `PAY-${e.orderId}-${Math.round(e.amount)}-${e.paidAt}-${e.method}`,
       })),
       orders
     );
@@ -1709,6 +1780,7 @@ export default function App() {
               customers={customers}
               orders={orders}
               payments={payments}
+              customerAdvances={customerAdvances}
               canDeleteCustomer={true}
               initialViewMode={customersViewMode}
               onSaveCustomer={handleSaveCustomer}

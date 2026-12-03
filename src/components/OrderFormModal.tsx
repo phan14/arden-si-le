@@ -52,6 +52,8 @@ export interface InitialOrderPaymentPayload {
   method: PaymentMethod;
   paidAt: string;
   note?: string;
+  /** Stable across a retry of the same order-creation payment. */
+  idempotencyKey?: string;
 }
 
 interface OrderFormModalProps {
@@ -799,6 +801,8 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
               amount: paidOnCreate,
               method: paymentMethod,
               paidAt: paymentPaidAt ? new Date(paymentPaidAt).toISOString() : new Date().toISOString(),
+              // A deterministic key makes a retry safe without suppressing a later, separate receipt.
+              idempotencyKey: `ORDER-CREATE-${draftOrder.id}-${paidOnCreate}-${paymentPaidAt || 'now'}`,
               note:
                 paymentNoteInput.trim() ||
                 (paymentChoice === 'full' ? 'Thanh toán đủ khi tạo đơn' : 'Đặt cọc / thanh toán đợt 1 khi tạo đơn'),
@@ -999,6 +1003,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                   <select
                     value={formData.customerType || 'Khách Sỉ'}
                     onChange={(e) => applyCustomerTypeWorkflow(e.target.value as 'Khách Sỉ' | 'Khách Lẻ', currentCustomer)}
+                    disabled={customerMode === 'existing'}
                     className="w-full px-3.5 py-2.5 bg-white border border-slate-300 rounded-xl text-xs font-bold text-slate-900"
                   >
                     <option value="Khách Sỉ">🏢 Khách Sỉ (Công nợ / Đặt lô)</option>
@@ -1012,8 +1017,9 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                     type="text"
                     required
                     value={formData.id || ''}
-                    onChange={(e) => setFormData({ ...formData, id: e.target.value })}
-                    className="w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl font-mono text-xs font-bold text-blue-700"
+                    readOnly
+                    title="Mã đơn được hệ thống cấp tự động để tránh ghi đè đơn khác."
+                    className="w-full px-3.5 py-2.5 bg-slate-100 border border-slate-300 rounded-xl font-mono text-xs font-bold text-blue-700 cursor-not-allowed"
                   />
                 </div>
               </div>
@@ -1057,8 +1063,9 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                     type="text"
                     required
                     value={formData.id || ''}
-                    onChange={(e) => setFormData({ ...formData, id: e.target.value })}
-                    className="w-full px-3 py-2 bg-white border border-slate-300 rounded-xl font-mono text-xs font-bold text-blue-700"
+                    readOnly
+                    title="Mã đơn được hệ thống cấp tự động để tránh ghi đè đơn khác."
+                    className="w-full px-3 py-2 bg-slate-100 border border-slate-300 rounded-xl font-mono text-xs font-bold text-blue-700 cursor-not-allowed"
                   />
                 </div>
                 <div>

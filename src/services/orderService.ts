@@ -5,7 +5,8 @@ import {
   deleteDoc,
   onSnapshot,
   getDocs,
-  writeBatch
+  writeBatch,
+  runTransaction
 } from 'firebase/firestore';
 import { db } from '../firebase';
 import { Order, OrderChangeLogEntry } from '../types/order';
@@ -265,19 +266,46 @@ export function setLocalCachedOrders(orders: Order[]) {
  */
 export async function upsertOrdersToFirestore(
   touchedOrders: Order[],
-  allOrdersAfter: Order[]
+  allOrdersAfter: Order[],
+  options?: { createOnly?: boolean }
 ): Promise<Order[]> {
   const stampedTouched = touchedOrders.map((o) => recalculateOrder(o) as Order);
   const touchedMap = new Map(stampedTouched.map((o) => [o.id, o]));
   const nextAll = allOrdersAfter.map((o) => touchedMap.get(o.id) || o);
-  setLocalCachedOrders(nextAll);
 
-  if (stampedTouched.length === 0) return nextAll;
+  if (stampedTouched.length === 0) {
+    setLocalCachedOrders(nextAll);
+    return nextAll;
+  }
 
   if (isNavigatorOffline()) {
+    setLocalCachedOrders(nextAll);
     stampedTouched.forEach((o) => enqueueOfflineSync(ORDERS_COLLECTION, o.id, o, 'set'));
     return nextAll;
   }
+
+  if (options?.createOnly) {
+    try {
+      await runTransaction(db, async (transaction) => {
+        const refs = stampedTouched.map((o) => doc(db, ORDERS_COLLECTION, o.id));
+        const remoteDocs = await Promise.all(refs.map((ref) => transaction.get(ref)));
+        const duplicateIndex = remoteDocs.findIndex((snapshot) => snapshot.exists());
+        if (duplicateIndex >= 0) {
+          throw new Error(`Mã đơn #${stampedTouched[duplicateIndex].id} đã tồn tại. Không thể ghi đè đơn cũ.`);
+        }
+        stampedTouched.forEach((order, index) => {
+          transaction.set(refs[index], stripUndefined(order));
+        });
+      });
+      setLocalCachedOrders(nextAll);
+      return nextAll;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, ORDERS_COLLECTION);
+      throw error;
+    }
+  }
+
+  setLocalCachedOrders(nextAll);
 
   try {
     for (const chunk of chunkArray(stampedTouched, 400)) {
@@ -431,6 +459,8 @@ export interface SaveOrderOptions {
   expectedVersion?: number;
   changeNote?: string;
   operatorName?: string;
+  /** Reject an existing ID instead of treating it as an update. */
+  createOnly?: boolean;
 }
 
 function buildOrderChangeLogs(
@@ -540,6 +570,12 @@ export async function saveOrder(order: Order, options?: SaveOrderOptions): Promi
   const idx = current.findIndex((o) => o.id === order.id);
   const existing = idx >= 0 ? current[idx] : undefined;
 
+  if (options?.createOnly && existing) {
+    throw new Error(
+      `Mã đơn #${order.id} đã tồn tại. Hệ thống đã chặn thao tác để tránh ghi đè đơn cũ.`
+    );
+  }
+
   if (
     options?.expectedVersion !== undefined &&
     existing &&
@@ -566,6 +602,27 @@ export async function saveOrder(order: Order, options?: SaveOrderOptions): Promi
     idx >= 0
       ? [...current.slice(0, idx), orderWithTime, ...current.slice(idx + 1)]
       : [orderWithTime, ...current];
+
+  // A local cache check alone cannot protect against two staff members creating
+  // an order at the same time. Create-only saves therefore use a Firestore
+  // transaction that refuses to overwrite an existing document.
+  if (options?.createOnly && !isNavigatorOffline()) {
+    const docRef = doc(db, ORDERS_COLLECTION, orderWithTime.id);
+    try {
+      await runTransaction(db, async (transaction) => {
+        const remote = await transaction.get(docRef);
+        if (remote.exists()) {
+          throw new Error(`Mã đơn #${orderWithTime.id} đã tồn tại. Không thể ghi đè đơn cũ.`);
+        }
+        transaction.set(docRef, stripUndefined(orderWithTime));
+      });
+      setLocalCachedOrders(updatedList);
+      return getLocalCachedOrders();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, `${ORDERS_COLLECTION}/${orderWithTime.id}`);
+      throw error;
+    }
+  }
   setLocalCachedOrders(updatedList);
 
   if (isNavigatorOffline()) {
