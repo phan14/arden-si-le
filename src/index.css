@@ -15,6 +15,26 @@
 }
 
 @media print {
+  body:has(.ledger-print-overlay) * {
+    visibility: hidden;
+  }
+  body .ledger-print-overlay,
+  body .ledger-print-overlay * {
+    visibility: visible;
+  }
+  .ledger-print-overlay,
+  .ledger-print-container,
+  .ledger-print-body {
+    display: block !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    box-shadow: none !important;
+  }
+  .ledger-print-overlay {
+    padding: 0 !important;
+    z-index: 9999 !important;
+  }
   body {
     background-color: #ffffff !important;
     color: #000000 !important;

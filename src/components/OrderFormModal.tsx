@@ -47,19 +47,14 @@ import {
 } from '../utils/customerProductUtils';
 import { compressImageFile } from '../utils/imageCompress';
 
-export interface InitialOrderPaymentPayload {
-  amount: number;
-  method: PaymentMethod;
-  paidAt: string;
-  note?: string;
-  /** Stable across a retry of the same order-creation payment. */
-  idempotencyKey?: string;
-}
+import { InitialOrderPaymentPayload, OrderDepositPendingError } from '../utils/orderSaveError';
+export type { InitialOrderPaymentPayload } from '../utils/orderSaveError';
 
 interface OrderFormModalProps {
   isOpen: boolean;
   onClose: () => void;
   onSave: (order: Order, initialPayment?: InitialOrderPaymentPayload) => Promise<void>;
+  onRetryInitialPayment: (order: Order, payment: InitialOrderPaymentPayload) => Promise<void>;
   orderToEdit?: Order | null;
   operatorRole?: UserRole;
   existingOrdersCount: number;
@@ -94,6 +89,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
   isOpen,
   onClose,
   onSave,
+  onRetryInitialPayment,
   orderToEdit,
   operatorRole = 'ADMIN',
   customers = [],
@@ -233,6 +229,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
   const [inlinePriceText, setInlinePriceText] = useState<string>('150,000');
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [pendingDeposit, setPendingDeposit] = useState<OrderDepositPendingError | null>(null);
   const [keepOpenForNextItem, setKeepOpenForNextItem] = useState(false);
 
   const currentCustomer = useMemo(() => {
@@ -300,6 +297,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
 
   useEffect(() => {
     if (!isOpen) return;
+    setPendingDeposit(null);
     setFormError(null);
     setShowCopyFactoryTemplates(false);
     setZoomedImageUrl(null);
@@ -693,6 +691,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting || pendingDeposit) return;
     setFormError(null);
 
     const q = Number(formData.orderQty);
@@ -858,7 +857,22 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
       }
     } catch (err) {
       console.error(err);
-      setFormError('Có lỗi xảy ra khi lưu đơn hàng. Vui lòng thử lại.');
+      if (err instanceof OrderDepositPendingError) setPendingDeposit(err);
+      setFormError(err instanceof Error ? err.message : 'Có lỗi xảy ra khi lưu đơn hàng. Vui lòng thử lại.');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleRetryDeposit = async () => {
+    if (!pendingDeposit || isSubmitting) return;
+    setIsSubmitting(true);
+    try {
+      await onRetryInitialPayment(pendingDeposit.order, pendingDeposit.payment);
+      setPendingDeposit(null);
+      onClose();
+    } catch (error) {
+      setFormError('Đã lưu đơn #' + pendingDeposit.order.id + ', chưa xác nhận ghi nhận cọc. ' + (error instanceof Error ? error.message : 'Vui lòng thử lại.'));
     } finally {
       setIsSubmitting(false);
     }
@@ -2113,6 +2127,14 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
             </div>
           )}
 
+          {pendingDeposit && (
+            <div role="status" className="p-3 bg-amber-50 border border-amber-300 rounded-xl space-y-2">
+              <p>Đơn #{pendingDeposit.order.id} đã được lưu. Thử lại khoản cọc {formatVND(pendingDeposit.payment.amount)} trên chính đơn này.</p>
+              <button type="button" disabled={isSubmitting} onClick={handleRetryDeposit} className="px-4 py-2 bg-blue-600 text-white rounded-lg font-semibold">
+                {isSubmitting ? 'Đang ghi nhận cọc...' : 'Thử lại khoản cọc'}
+              </button>
+            </div>
+          )}
           {/* FOOTER */}
           <div className="pt-3 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 sticky bottom-0 bg-white/95 backdrop-blur-md p-2 -mx-5 -mb-5 px-6 rounded-b-2xl shadow-lg">
             <span className="text-[11px] text-slate-500 flex items-center gap-1">
@@ -2131,7 +2153,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                 <button
                   type="submit"
                   onClick={() => setKeepOpenForNextItem(true)}
-                  disabled={isSubmitting}
+                  disabled={isSubmitting || Boolean(pendingDeposit)}
                   className="px-4 py-2.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl font-bold text-xs flex items-center gap-1.5 cursor-pointer"
                 >
                   <Plus className="w-4 h-4" />
@@ -2141,7 +2163,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
               <button
                 type="submit"
                 onClick={() => setKeepOpenForNextItem(false)}
-                disabled={isSubmitting}
+                disabled={isSubmitting || Boolean(pendingDeposit)}
                 className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl font-bold text-xs flex items-center gap-2 cursor-pointer"
               >
                 <Package className="w-4 h-4" />

@@ -50,6 +50,7 @@ interface PartialDeliveryModalProps {
   deliveries?: DeliveryRecord[];
   operator?: OperatorSession;
   onCreateDeliveryBatch: (payload: {
+    idempotencyKey?: string;
     deliveryDate: string;
     driverName?: string;
     confirmedBy: string;
@@ -70,6 +71,8 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
   initialCustomerName,
 }) => {
   const printRef = useRef<HTMLDivElement>(null);
+  const pendingDelivery = useRef<{ fingerprint: string; key: string } | null>(null);
+  const savingRef = useRef(false);
 
   const [selectedCustomer, setSelectedCustomer] = useState<string>(
     initialCustomerName || 'ALL'
@@ -252,6 +255,7 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
   };
 
   const handleSaveBatchDelivery = async () => {
+    if (savingRef.current) return;
     if (activeBatchItems.length === 0) {
       setToastMessage('⚠️ Vui lòng nhập số lượng giao lớn hơn 0 cho ít nhất 1 mặt hàng!');
       setTimeout(() => setToastMessage(''), 3000);
@@ -266,6 +270,7 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
       return;
     }
 
+    savingRef.current = true;
     setIsSaving(true);
     setToastMessage('⏳ Đang lập phiếu giao hàng & cập nhật công nợ đợt giao...');
 
@@ -276,7 +281,12 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
         deliverQty: deliverQuantities[r.rowKey] || 0,
       }));
 
+      const fingerprint = JSON.stringify({ deliveryDate, lines, selectedCustomer });
+      if (pendingDelivery.current?.fingerprint !== fingerprint) {
+        pendingDelivery.current = { fingerprint, key: crypto.randomUUID() };
+      }
       const created = await onCreateDeliveryBatch({
+        idempotencyKey: pendingDelivery.current.key,
         deliveryDate,
         driverName: driverName.trim() || undefined,
         confirmedBy: confirmedBy.trim() || 'Quản lý kho',
@@ -285,6 +295,7 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
         lines,
       });
 
+      pendingDelivery.current = null;
       handleResetQuantities();
       setIsSaving(false);
       setToastMessage(
@@ -298,6 +309,8 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
       setIsSaving(false);
       setToastMessage(`❌ ${err?.message || 'Lỗi lưu dữ liệu. Vui lòng thử lại.'}`);
       setTimeout(() => setToastMessage(''), 4000);
+    } finally {
+      savingRef.current = false;
     }
   };
 

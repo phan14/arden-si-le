@@ -7,6 +7,7 @@ import { CustomersView } from './components/CustomersView';
 import { VatBatchView } from './components/VatBatchView';
 import { PrintDocumentsView } from './components/PrintDocumentsView';
 import { OrderFormModal, InitialOrderPaymentPayload } from './components/OrderFormModal';
+import { OrderDepositPendingError } from './utils/orderSaveError';
 import { SimpleBillModal } from './components/SimpleBillModal';
 import { PartialDeliveryModal } from './components/PartialDeliveryModal';
 import { BulkOrderFormModal } from './components/BulkOrderFormModal';
@@ -860,25 +861,32 @@ export default function App() {
 
     // 1. Save order locally & update React state immediately
     let updatedList = await saveOrder(orderWithTime, { createOnly: !orderToEdit });
+    setOrders(updatedList);
+    enqueueTwoWaySync('orders', orderWithTime.id, orderToEdit ? 'update' : 'create', { orderId: orderWithTime.id });
+    triggerGoogleSheetAutoSync(updatedList, getLocalCachedCustomers());
 
     // 2. If user recorded an actual immediate payment/deposit on creation, append immutable PaymentTransaction
     if (initialPayment && initialPayment.amount > 0) {
       const savedTarget = updatedList.find((o) => o.id === orderWithTime.id) || orderWithTime;
-      const res = await recordOrderPayment({
-        order: savedTarget,
-        amount: initialPayment.amount,
-        method: initialPayment.method,
-        paidAt: initialPayment.paidAt,
-        confirmedBy: operator.name,
-        role: operator.role,
-        note: initialPayment.note,
-        idempotencyKey: initialPayment.idempotencyKey,
-      });
-      setPayments(res.payments);
-      setPaymentAllocations(res.allocations);
-      setCustomerAdvances(res.advances);
-      setDeliveries(res.deliveries);
-      updatedList = res.orders;
+      try {
+        const res = await recordOrderPayment({
+          order: savedTarget,
+          amount: initialPayment.amount,
+          method: initialPayment.method,
+          paidAt: initialPayment.paidAt,
+          confirmedBy: operator.name,
+          role: operator.role,
+          note: initialPayment.note,
+          idempotencyKey: initialPayment.idempotencyKey,
+        });
+        setPayments(res.payments);
+        setPaymentAllocations(res.allocations);
+        setCustomerAdvances(res.advances);
+        setDeliveries(res.deliveries);
+        updatedList = res.orders;
+      } catch (error) {
+        throw new OrderDepositPendingError(savedTarget, initialPayment, error);
+      }
     }
 
     setOrders(updatedList);
@@ -900,14 +908,37 @@ export default function App() {
     );
 
     // 3. Enqueue & Google Sheet auto-sync (debounced in background)
-    enqueueTwoWaySync('orders', orderWithTime.id, orderToEdit ? 'update' : 'create', {
-      orderId: orderWithTime.id,
-      customerCode: orderWithTime.customerCode,
-    });
     if (initialPayment && initialPayment.amount > 0) {
       enqueueTwoWaySync('payments', orderWithTime.id, 'create', { amount: initialPayment.amount });
     }
     triggerGoogleSheetAutoSync(updatedList, mergedCusts);
+  };
+
+  const handleRetryInitialPayment = async (order: Order, payment: InitialOrderPaymentPayload) => {
+    const savedOrder = getLocalCachedOrders().find((item) => item.id === order.id) || order;
+    const result = await recordOrderPayment({
+      order: savedOrder, ...payment, confirmedBy: operator.name, role: operator.role,
+    });
+    setOrders(result.orders);
+    setPayments(result.payments);
+    setPaymentAllocations(result.allocations);
+    setCustomerAdvances(result.advances);
+    setDeliveries(result.deliveries);
+    enqueueTwoWaySync('payments', order.id, 'create', { amount: payment.amount });
+    triggerGoogleSheetAutoSync(result.orders, getLocalCachedCustomers());
+    showToast('Đã ghi nhận cọc cho đơn #' + order.id);
+  };
+
+  // Production changes update an existing order independently of the order editor.
+  const handleSaveProductionOrder = async (order: Order) => {
+    const orderWithTime = { ...order, updatedAt: new Date().toISOString() };
+    const updatedList = await saveOrder(orderWithTime, { createOnly: false });
+    setOrders(updatedList);
+    enqueueTwoWaySync('orders', orderWithTime.id, 'update', {
+      orderId: orderWithTime.id,
+      customerCode: orderWithTime.customerCode,
+    });
+    triggerGoogleSheetAutoSync(updatedList, getLocalCachedCustomers());
   };
 
   const handleSaveBatchOrders = async (
@@ -1020,6 +1051,7 @@ export default function App() {
   };
 
   const handleCreateDeliveryBatch = async (payload: {
+    idempotencyKey?: string;
     deliveryDate: string;
     driverName?: string;
     confirmedBy: string;
@@ -1761,7 +1793,7 @@ export default function App() {
             <ProductionKanbanView
               orders={orders}
               canOverDeliver={true}
-              onSaveOrder={handleSaveOrder}
+              onSaveOrder={handleSaveProductionOrder}
               onEditOrder={handleEditOrder}
               onOpenQuickBill={(o) => handleOpenQuickBill(o)}
               onOpenPartialDelivery={(custName) => {
@@ -1829,6 +1861,7 @@ export default function App() {
           {activeTab === 'print-docs' && (
             <PrintDocumentsView
               orders={orders}
+              deliveries={deliveries}
               selectedOrder={printOrder}
               selectedBatchName={printBatchName}
               initialDocType={printDocType}
@@ -1949,6 +1982,7 @@ export default function App() {
           setCreateOrderProductName(undefined);
         }}
         onSave={handleSaveOrder}
+        onRetryInitialPayment={handleRetryInitialPayment}
         orderToEdit={orderToEdit}
         operatorRole={operator.role}
         existingOrdersCount={orders.length}

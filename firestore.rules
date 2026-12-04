@@ -16,10 +16,26 @@ service cloud.firestore {
     match /payments/{paymentId} {
       allow read, write: if true;
     }
-    // Receipt idempotency reservations are created in a Firestore transaction
-    // before any debt-changing payment is recorded.
+    // A completed key is created atomically with its receipt/delivery.
+    // Access follows this app's existing unauthenticated ledger access model.
+    // Keys are immutable; creating an orphan processing lock is forbidden.
     match /payment_idempotency/{idempotencyKey} {
-      allow read, write: if true;
+      allow get: if true;
+      allow create: if request.resource.data.keys().hasOnly([
+          'idempotencyKey', 'status', 'paymentId', 'completedAt', 'updatedAt'
+        ])
+        && request.resource.data.status == 'completed'
+        && request.resource.data.idempotencyKey is string
+        && request.resource.data.paymentId is string
+        && request.resource.data.completedAt is string
+        && request.resource.data.updatedAt is string
+        && (
+          (existsAfter(/databases/$(database)/documents/payments/$(request.resource.data.paymentId))
+            && getAfter(/databases/$(database)/documents/payments/$(request.resource.data.paymentId)).data.idempotencyKey == request.resource.data.idempotencyKey)
+          || (existsAfter(/databases/$(database)/documents/deliveries/$(request.resource.data.paymentId))
+            && 'DELIVERY-' + getAfter(/databases/$(database)/documents/deliveries/$(request.resource.data.paymentId)).data.get('idempotencyKey', request.resource.data.paymentId) == request.resource.data.idempotencyKey)
+        );
+      allow update, delete, list: if false;
     }
     match /vat_invoices/{invoiceId} {
       allow read, write: if true;

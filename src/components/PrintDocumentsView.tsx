@@ -1,13 +1,14 @@
 import React, { useState, useRef } from 'react';
 import { toPng } from 'html-to-image';
 import { Printer, ArrowLeft, FileText, CheckCircle2, Camera, Copy, Check, Share2, Scissors, Edit3, Building2, User, FileDown } from 'lucide-react';
-import { Order } from '../types/order';
-import { formatVND, formatNumber, numberToVietnameseWords } from '../utils/orderCalculations';
+import { Order, DeliveryRecord } from '../types/order';
+import { formatVND, formatNumber, numberToVietnameseWords, formatDateDDMMYYYY } from '../utils/orderCalculations';
 import { WORKSHOP_INFO } from '../data/workshopInfo';
 import { exportElementToPdf, printElementSafely } from '../utils/printPdfUtils';
 
 interface PrintDocumentsViewProps {
   orders: Order[];
+  deliveries?: DeliveryRecord[];
   selectedOrder?: Order | null;
   selectedBatchName?: string | null;
   initialDocType?: 'delivery' | 'vat-batch' | 'deposit' | 'shipping-label' | 'quotation';
@@ -17,6 +18,7 @@ interface PrintDocumentsViewProps {
 
 export const PrintDocumentsView: React.FC<PrintDocumentsViewProps> = ({
   orders,
+  deliveries = [],
   selectedOrder,
   selectedBatchName,
   initialDocType = 'delivery',
@@ -41,6 +43,9 @@ export const PrintDocumentsView: React.FC<PrintDocumentsViewProps> = ({
   });
 
   const currentOrder = orders.find((o) => o.id === activeOrderId) || orders[0];
+  const latestDelivery = deliveries
+    .filter((delivery) => !delivery.isVoided && delivery.orderIds.includes(currentOrder?.id))
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))[0];
   const currentBatchOrders = orders.filter((o) => o.vatBatch === activeBatch);
 
   if (!currentOrder && docType !== 'vat-batch') {
@@ -975,7 +980,7 @@ Số lượng: ${formatNumber(currentOrder.orderQty)} cái
               </div>
 
               <div className="text-right">
-                <span className="text-[11px] font-bold text-slate-500 block">Ngày giao: {new Date().toLocaleDateString('vi-VN')}</span>
+                <span className="text-[11px] font-bold text-slate-500 block">Ngày giao: {latestDelivery ? formatDateDDMMYYYY(latestDelivery.deliveryDate) : 'Chưa lập phiếu giao'}</span>
               </div>
             </div>
           </div>

@@ -522,7 +522,7 @@ export const LedgerDetailModal: React.FC<LedgerDetailModalProps> = ({
               <Calendar className="w-3.5 h-3.5 text-blue-700" />
               <span>Ngày giao hàng:</span>
               <strong className="font-mono text-slate-900">{formatDateDDMMYYYY(del.deliveryDate)}</strong>
-              <span className="text-slate-400">({formatDateTimeVN(del.deliveredAt)})</span>
+              <span className="text-slate-400">Lập phiếu: {formatDateTimeVN(del.createdAt)}</span>
             </div>
           </div>
 
@@ -1058,11 +1058,11 @@ export const LedgerDetailModal: React.FC<LedgerDetailModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
+      className="ledger-print-overlay fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
       onClick={onClose}
     >
       <div
-        className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95"
+        className="ledger-print-container bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-4xl max-h-[92vh] flex flex-col overflow-hidden animate-in fade-in zoom-in-95"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Modal Header */}
@@ -1090,7 +1090,7 @@ export const LedgerDetailModal: React.FC<LedgerDetailModalProps> = ({
         </div>
 
         {/* Modal Scrollable Body */}
-        <div ref={printRef} className="p-4 sm:p-6 overflow-y-auto flex-1">
+        <div ref={printRef} className="ledger-print-body p-4 sm:p-6 overflow-y-auto flex-1">
           {liveTarget.kind === 'payment' && renderPaymentDetail(liveTarget.payment)}
           {liveTarget.kind === 'delivery' && renderDeliveryDetail(liveTarget.delivery)}
           {liveTarget.kind === 'allocation' && renderAllocationDetail(liveTarget.allocation)}
@@ -1162,7 +1162,7 @@ export const LedgerDetailModal: React.FC<LedgerDetailModalProps> = ({
         )}
 
         {/* Modal Footer Actions */}
-        <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+        <div className="no-print px-5 py-3.5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
@@ -1170,7 +1170,7 @@ export const LedgerDetailModal: React.FC<LedgerDetailModalProps> = ({
               className="px-3.5 py-2 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
-              <span>In phiếu chi tiết</span>
+              <span>{liveTarget.kind === 'payment' ? 'In phiếu thu' : 'In phiếu chi tiết'}</span>
             </button>
             {liveTarget.kind === 'payment' &&
               !liveTarget.payment.isReversed &&

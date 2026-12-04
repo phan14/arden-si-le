@@ -107,6 +107,7 @@ export const ProductionKanbanView: React.FC<ProductionKanbanViewProps> = ({
   // Quick single-order delivery dialog
   const [quickDeliveryOrder, setQuickDeliveryOrder] = useState<Order | null>(null);
   const [quickDeliverQty, setQuickDeliverQty] = useState<number>(0);
+  const [quickDeliveryDate, setQuickDeliveryDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [quickDepositAdd, setQuickDepositAdd] = useState<number>(0);
   const [quickPayMethod, setQuickPayMethod] = useState<PaymentMethod>('Chuyển khoản');
   const [quickDeliveryNote, setQuickDeliveryNote] = useState<string>('');
@@ -558,7 +559,7 @@ export const ProductionKanbanView: React.FC<ProductionKanbanViewProps> = ({
         !(Array.isArray(quickDeliveryOrder.items) && quickDeliveryOrder.items.length > 0)
       ) {
         await onCreateDeliveryBatch({
-          deliveryDate: new Date().toISOString().slice(0, 10),
+          deliveryDate: quickDeliveryDate,
           confirmedBy: 'Quản lý chuyền',
           note: quickDeliveryNote || `Xuất nhanh từ Kanban (${deliverNow} cái)`,
           allowOverDelivery: allowQuickOverDelivery && deliverNow > remainingAllowed,
@@ -1523,6 +1524,16 @@ export const ProductionKanbanView: React.FC<ProductionKanbanViewProps> = ({
               </div>
 
               <div>
+                <label className="block font-semibold text-slate-700 mb-1">
+                  Ngày giao hàng:
+                </label>
+                <input
+                  type="date"
+                  aria-label="Ngày giao hàng"
+                  value={quickDeliveryDate}
+                  onChange={(e) => setQuickDeliveryDate(e.target.value)}
+                  className="w-full px-3 py-2 mb-3 rounded-lg border border-slate-300 font-mono text-sm"
+                />
                 <label className="block font-semibold text-slate-700 mb-1">
                   Số lượng xuất xưởng đợt này (cái):
                 </label>

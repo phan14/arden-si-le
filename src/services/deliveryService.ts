@@ -7,6 +7,7 @@ import {
   writeBatch,
 } from 'firebase/firestore';
 import { db, testConnection } from '../firebase';
+import { commitFinancialMutation, FinancialWrite } from './financialTransaction';
 import {
   Customer,
   CustomerAdvance,
@@ -19,6 +20,7 @@ import { addCalendarDays, chunkArray, recalculateOrder } from '../utils/orderCal
 import { stripUndefined } from '../utils/firestoreSanitize';
 import {
   getLocalCachedOrders,
+  setLocalCachedOrders,
   upsertOrdersToFirestore,
   enqueueOfflineSync,
   isNavigatorOffline,
@@ -327,8 +329,12 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
   }
 
   const now = new Date().toISOString();
-  const deliveryDate = input.deliveryDate || now.slice(0, 10);
-  const deliveredAt = input.deliveredAt || now;
+  const deliveryDate = input.deliveryDate;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(deliveryDate || '') ||
+      Number.isNaN(Date.parse(deliveryDate)) || new Date(deliveryDate).toISOString().slice(0, 10) !== deliveryDate) {
+    throw new Error('Ngày giao hàng không hợp lệ. Vui lòng chọn lại ngày trước khi lưu.');
+  }
+  const deliveredAt = input.deliveredAt || new Date(deliveryDate + 'T12:00:00').toISOString();
   const deliveryNumber = generateNextDeliveryNumber(deliveryDate, existingDeliveries);
   const totalAmount = subtotal + vatAmountTotal;
   const effectiveVatRate =
@@ -385,7 +391,8 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
   };
 
   // Auto-offset matching order_deposit CustomerAdvances onto this newly delivered DeliveryRecord!
-  let currentAdvances: any[] = [...(getCollectionCacheSync<any[]>(ADVANCES_STORAGE_KEY_SHARED) || [])];
+  const originalAdvances: any[] = [...(getCollectionCacheSync<any[]>(ADVANCES_STORAGE_KEY_SHARED) || [])];
+  let currentAdvances = [...originalAdvances];
   let currentAllocations: any[] = [...(getCollectionCacheSync<any[]>(ALLOCATIONS_STORAGE_KEY_SHARED) || [])];
 
   const orderValueByOid = new Map<string, number>();
@@ -406,7 +413,7 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
       deliveryRecord.remainingDebt > 0
     ) {
       const capForOrder = Math.min(
-        orderValueByOid.get(adv.orderId) || deliveryRecord.remainingDebt,
+        orderValueByOid.get(adv.orderId) ?? 0,
         deliveryRecord.remainingDebt
       );
       const offsetAmt = Math.min(adv.remainingAmount, capForOrder);
@@ -419,6 +426,7 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
             ? 'Đã thanh toán đủ'
             : 'Thanh toán một phần';
 
+        orderValueByOid.set(adv.orderId, Math.max(0, (orderValueByOid.get(adv.orderId) || 0) - offsetAmt));
         const nextUsed = (adv.usedAmount || 0) + offsetAmt;
         const nextRem = Math.max(0, adv.originalAmount - nextUsed);
         const updatedAdv = {
@@ -454,30 +462,7 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
     return adv;
   });
 
-  if (newAutoAllocs.length > 0) {
-    currentAllocations = [...newAutoAllocs, ...currentAllocations];
-    setCollectionCache(ADVANCES_STORAGE_KEY_SHARED, currentAdvances);
-    setCollectionCache(ALLOCATIONS_STORAGE_KEY_SHARED, currentAllocations);
-    if (isNavigatorOffline()) {
-      mutatedAdvances.forEach((adv) => enqueueOfflineSync('customer_advances', adv.id, adv, 'set'));
-      newAutoAllocs.forEach((al) => enqueueOfflineSync('payment_allocations', al.id, al, 'set'));
-    } else {
-      for (const adv of mutatedAdvances) {
-        try {
-          await setDoc(doc(db, 'customer_advances', adv.id), stripUndefined(adv), { merge: true });
-        } catch {
-          enqueueOfflineSync('customer_advances', adv.id, adv, 'set');
-        }
-      }
-      for (const al of newAutoAllocs) {
-        try {
-          await setDoc(doc(db, 'payment_allocations', al.id), stripUndefined(al));
-        } catch {
-          enqueueOfflineSync('payment_allocations', al.id, al, 'set');
-        }
-      }
-    }
-  }
+  currentAllocations = [...newAutoAllocs, ...currentAllocations];
 
   // Recalculate every touched Order WITHOUT touching paidAmount (delivery !== payment!)
   const updatedOrders: Order[] = [];
@@ -512,21 +497,31 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
     updatedOrders.push(finalizedOrder);
   }
 
-  const nextDeliveries = [deliveryRecord, ...existingDeliveries];
-  setLocalCachedDeliveries(nextDeliveries);
-  if (isNavigatorOffline()) {
-    enqueueOfflineSync(DELIVERIES_COLLECTION, deliveryRecord.id, deliveryRecord, 'set');
-  } else {
-    try {
-      await setDoc(doc(db, DELIVERIES_COLLECTION, deliveryRecord.id), stripUndefined(deliveryRecord));
-    } catch (err) {
-      enqueueOfflineSync(DELIVERIES_COLLECTION, deliveryRecord.id, deliveryRecord, 'set');
-      console.warn('Failed to persist delivery record to Firestore:', err);
+  const writes: FinancialWrite[] = [
+    { collection: DELIVERIES_COLLECTION, id: deliveryRecord.id, data: deliveryRecord },
+    ...updatedOrders.map((data) => ({ collection: 'orders', id: data.id, data, expected: allOrders.find((o) => o.id === data.id) })),
+    ...mutatedAdvances.map((data) => ({ collection: 'customer_advances', id: data.id, data, expected: originalAdvances.find((a) => a.id === data.id) })),
+    ...newAutoAllocs.map((data) => ({ collection: 'payment_allocations', id: data.id, data })),
+  ];
+  const committed = await commitFinancialMutation('DELIVERY-' + (input.idempotencyKey || deliveryRecord.id), deliveryRecord.id, writes);
+  if (committed.deduplicated) {
+    const snapshots = await Promise.all(['orders', 'deliveries', 'customer_advances', 'payment_allocations'].map((name) => getDocs(collection(db, name))));
+    const records = snapshots.map((snapshot) => snapshot.docs.map((item) => item.data()));
+    setLocalCachedOrders(records[0] as Order[]);
+    setLocalCachedDeliveries(records[1] as DeliveryRecord[]);
+    setCollectionCache(ADVANCES_STORAGE_KEY_SHARED, records[2]);
+    setCollectionCache(ALLOCATIONS_STORAGE_KEY_SHARED, records[3]);
+    if (!records[1].some((d) => d.idempotencyKey === input.idempotencyKey && !d.isVoided)) {
+      throw new Error('Phiếu giao đã xử lý nhưng không còn hợp lệ. Cần đối soát trước khi giao lại.');
     }
+    return createDeliveryBatch({ ...input, ordersPool: undefined, deliveriesPool: undefined });
   }
-
-  const mergedAllOrders = allOrders.map((o) => orderMap.get(o.id) || o);
-  const persistedOrders = await upsertOrdersToFirestore(updatedOrders, mergedAllOrders);
+  const nextDeliveries = [deliveryRecord, ...existingDeliveries];
+  const persistedOrders = allOrders.map((o) => orderMap.get(o.id) || o);
+  setLocalCachedDeliveries(nextDeliveries);
+  setLocalCachedOrders(persistedOrders);
+  setCollectionCache(ADVANCES_STORAGE_KEY_SHARED, currentAdvances);
+  setCollectionCache(ALLOCATIONS_STORAGE_KEY_SHARED, currentAllocations);
 
   return {
     delivery: deliveryRecord,
