@@ -503,19 +503,7 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
     ...mutatedAdvances.map((data) => ({ collection: 'customer_advances', id: data.id, data, expected: originalAdvances.find((a) => a.id === data.id) })),
     ...newAutoAllocs.map((data) => ({ collection: 'payment_allocations', id: data.id, data })),
   ];
-  const committed = await commitFinancialMutation('DELIVERY-' + (input.idempotencyKey || deliveryRecord.id), deliveryRecord.id, writes);
-  if (committed.deduplicated) {
-    const snapshots = await Promise.all(['orders', 'deliveries', 'customer_advances', 'payment_allocations'].map((name) => getDocs(collection(db, name))));
-    const records = snapshots.map((snapshot) => snapshot.docs.map((item) => item.data()));
-    setLocalCachedOrders(records[0] as Order[]);
-    setLocalCachedDeliveries(records[1] as DeliveryRecord[]);
-    setCollectionCache(ADVANCES_STORAGE_KEY_SHARED, records[2]);
-    setCollectionCache(ALLOCATIONS_STORAGE_KEY_SHARED, records[3]);
-    if (!records[1].some((d) => d.idempotencyKey === input.idempotencyKey && !d.isVoided)) {
-      throw new Error('Phiếu giao đã xử lý nhưng không còn hợp lệ. Cần đối soát trước khi giao lại.');
-    }
-    return createDeliveryBatch({ ...input, ordersPool: undefined, deliveriesPool: undefined });
-  }
+  await commitFinancialMutation(writes);
   const nextDeliveries = [deliveryRecord, ...existingDeliveries];
   const persistedOrders = allOrders.map((o) => orderMap.get(o.id) || o);
   setLocalCachedDeliveries(nextDeliveries);

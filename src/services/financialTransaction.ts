@@ -24,24 +24,14 @@ function canonical(value: any): string {
   return JSON.stringify(value) ?? 'undefined';
 }
 
-/** A receipt, its debt changes and its completed key commit together or not at all. */
+/** Receipt and debt changes commit together without a separate lock collection. */
 export async function commitFinancialMutation(
-  key: string,
-  resultId: string,
   writes: FinancialWrite[],
-): Promise<{ deduplicated: boolean }> {
+): Promise<void> {
   if (writes.length > 450) throw new Error('Quá nhiều bản ghi trong một giao dịch. Vui lòng chia nhỏ.');
-  const lockRef = doc(db, 'payment_idempotency', encodeURIComponent(key));
-  let deniedPath = lockRef.path;
+  let deniedPath = '';
   try {
     return await runTransaction(db, async (transaction) => {
-      deniedPath = lockRef.path;
-      const lock = await transaction.get(lockRef);
-      if (lock.exists()) {
-        if (lock.data().status === 'completed') return { deduplicated: true };
-        // Old processing locks may already have partially written money. Never steal them.
-        throw new Error('Giao dịch cũ đang xử lý hoặc cần đối soát. Vui lòng kiểm tra phiếu thu trước khi thử lại.');
-      }
       const refs = writes.map((write) => doc(db, write.collection, write.id));
       for (let index = 0; index < writes.length; index++) {
         deniedPath = refs[index].path;
@@ -56,13 +46,8 @@ export async function commitFinancialMutation(
           throw new Error(`Bản ghi ${refs[index].path} đã tồn tại. Không thể ghi trùng.`);
         }
       }
-      deniedPath = writes.map((write) => `${write.collection}/${write.id}`).concat(lockRef.path).join(', ');
+      deniedPath = writes.map((write) => `${write.collection}/${write.id}`).join(', ');
       writes.forEach((write, index) => transaction.set(refs[index], stripUndefined(write.data), { merge: Boolean(write.expected) }));
-      transaction.set(lockRef, {
-        idempotencyKey: key, status: 'completed', paymentId: resultId,
-        completedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
-      });
-      return { deduplicated: false };
     });
   } catch (error: any) {
     if (error?.code === 'permission-denied') {

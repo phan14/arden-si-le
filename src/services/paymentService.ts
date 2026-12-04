@@ -5,7 +5,6 @@ import {
   deleteDoc,
   onSnapshot,
   getDocs,
-  getDocFromServer,
   writeBatch,
 } from 'firebase/firestore';
 import { db, testConnection } from '../firebase';
@@ -64,38 +63,6 @@ async function assertOnlineForFinancialMutation(action: string) {
     throw new Error(
       `Không thể ${action} khi đang offline. Vui lòng kết nối mạng và làm mới dữ liệu trước khi thao tác để tránh lệch công nợ.`
     );
-  }
-}
-
-async function refreshFinancialCaches(): Promise<void> {
-  const names = ['orders', 'deliveries', PAYMENTS_COLLECTION, ALLOCATIONS_COLLECTION, ADVANCES_COLLECTION];
-  const snapshots = await Promise.all(names.map((name) => getDocs(collection(db, name))));
-  const records = snapshots.map((snapshot) => snapshot.docs.map((item) => item.data()));
-  setLocalCachedOrders(records[0] as Order[]);
-  setLocalCachedDeliveries(records[1] as DeliveryRecord[]);
-  setLocalCachedPayments(records[2] as PaymentTransaction[]);
-  setLocalCachedPaymentAllocations(records[3] as PaymentAllocation[]);
-  setLocalCachedCustomerAdvances(records[4] as CustomerAdvance[]);
-}
-
-async function refreshCompletedPayment(key: string): Promise<boolean> {
-  const ref = doc(db, 'payment_idempotency', encodeURIComponent(key));
-  try {
-    const snapshot = await getDocFromServer(ref);
-    if (!snapshot.exists()) return false;
-    if (snapshot.data().status !== 'completed') {
-      throw new Error('Giao dịch cũ chưa hoàn tất. Cần đối soát phiếu thu trước khi thử lại.');
-    }
-    await refreshFinancialCaches();
-    if (!getLocalCachedPayments().some((p) => p.idempotencyKey === key && !p.isReversed)) {
-      throw new Error('Khóa đã hoàn tất nhưng phiếu thu không còn hợp lệ. Cần đối soát trước khi thu lại.');
-    }
-    return true;
-  } catch (error: any) {
-    if (error?.code === 'permission-denied') {
-      throw new Error(`Không có quyền đọc giao dịch tại ${ref.path}. Chưa ghi nhận khoản thu. Kiểm tra quy tắc Firestore đang triển khai.`, { cause: error });
-    }
-    throw error;
   }
 }
 
@@ -511,14 +478,12 @@ export async function recordAllocatedPayment(input: RecordAllocatedPaymentInput)
       .sort((a, b) => a.deliveryId.localeCompare(b.deliveryId))
       .map((a) => `${a.deliveryId}:${Math.round(Number(a.allocatedAmount) || 0)}`)
       .join('|')}`;
-  const confirmedOnServer = await refreshCompletedPayment(idempotencyKey);
   const existingPayments = getLocalCachedPayments();
   if (idempotencyKey) {
     const dupTx = existingPayments.find(
       (p) => !p.isReversed && p.idempotencyKey === idempotencyKey
     );
     if (dupTx) {
-      if (!confirmedOnServer) throw new Error('Phiếu thu cục bộ chưa có khóa xác nhận trên máy chủ. Cần đối soát trước khi thu lại.');
       return {
         payment: dupTx,
         payments: existingPayments,
@@ -732,14 +697,7 @@ export async function recordAllocatedPayment(input: RecordAllocatedPaymentInput)
     ...touchedOrdersList.map((data) => ({ collection: 'orders', id: data.id, data, expected: allOrders.find((o) => o.id === data.id) })),
   ];
   if (createdAdvance) writes.push({ collection: ADVANCES_COLLECTION, id: createdAdvance.id, data: createdAdvance });
-  const committed = await commitFinancialMutation(idempotencyKey, tx.id, writes);
-  if (committed.deduplicated) {
-    await refreshFinancialCaches();
-    if (!getLocalCachedPayments().some((p) => p.idempotencyKey === idempotencyKey && !p.isReversed)) {
-      throw new Error('Khóa giao dịch đã hoàn tất nhưng không tìm thấy phiếu thu hợp lệ. Cần đối soát trước khi thu lại.');
-    }
-    return recordAllocatedPayment({ ...input, ordersPool: undefined, deliveriesPool: undefined });
-  }
+  await commitFinancialMutation(writes);
   const nextPayments = [tx, ...getLocalCachedPayments()];
   const nextAllocations = [...createdAllocations, ...getLocalCachedPaymentAllocations()];
   const persistedOrders = allOrders.map((o) => orderMap.get(o.id) || o);
@@ -1037,12 +995,10 @@ export async function recordOrderPayment(input: RecordPaymentInput): Promise<{
   const idempotencyKey =
     input.idempotencyKey?.trim() ||
     `PAY-${order.id}-${Math.round(Number(input.amount) || 0)}-${paidAt}-${method}`;
-  const confirmedOnServer = await refreshCompletedPayment(idempotencyKey);
   if (idempotencyKey) {
     const existingPayments = getLocalCachedPayments();
     const dup = existingPayments.find((p) => !p.isReversed && p.idempotencyKey === idempotencyKey);
     if (dup) {
-      if (!confirmedOnServer) throw new Error('Phiếu thu cục bộ chưa có khóa xác nhận trên máy chủ. Cần đối soát trước khi thu lại.');
       return {
         payments: existingPayments,
         updatedOrder: getLocalCachedOrders().find((o) => o.id === order.id) || order,
@@ -1174,14 +1130,7 @@ export async function recordOrderPayment(input: RecordPaymentInput): Promise<{
     { collection: 'orders', id: updatedOrder.id, data: updatedOrder, expected: order },
   ];
   if (createdAdvance) writes.push({ collection: ADVANCES_COLLECTION, id: createdAdvance.id, data: createdAdvance });
-  const committed = await commitFinancialMutation(idempotencyKey, tx.id, writes);
-  if (committed.deduplicated) {
-    await refreshFinancialCaches();
-    if (!getLocalCachedPayments().some((p) => p.idempotencyKey === idempotencyKey && !p.isReversed)) {
-      throw new Error('Khóa giao dịch đã hoàn tất nhưng không tìm thấy phiếu thu hợp lệ. Cần đối soát trước khi thu lại.');
-    }
-    return recordOrderPayment(input);
-  }
+  await commitFinancialMutation(writes);
   const orders = nextOrdersList;
   setLocalCachedPayments(nextPayments);
   setLocalCachedCustomerAdvances(nextAdvances);

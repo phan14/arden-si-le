@@ -16,24 +16,16 @@ Các kiểm thử chỉ dùng Firestore Emulator, dự án `demo-arden-qa`. Khô
 
 Runner xóa dữ liệu dự án **demo** giữa các ca, chặn truy cập Firebase thật từ trình duyệt thử,
 và khôi phục rules local sau khi kết thúc. PDF mẫu nằm ở `.tmp/qa-receipt.pdf`.
-Trace rules từ ca thiếu quyền khóa nằm ở `.tmp/qa-denied-lock-rule-coverage.txt` (nội dung HTML).
 
 ## Các trường hợp kiểm tra
 
 - Cọc 7.500.000 đ, giao 120 áo đơn giá 150.000 đ (VAT 0), thu 10.500.000 đ: hai phiếu thu, nợ đơn và nợ phiếu giao bằng 0.
 - Ngày nhập 18/12/2026 được giữ nguyên từ ô nhập, payload tới bản ghi giao hàng.
-- Lỗi quyền đọc khóa và lỗi quyền ghi phiếu thu không để lại tiền, công nợ, khoản trả trước hay khóa dở dang.
 - Thử lại cùng khóa hoặc hai yêu cầu đồng thời chỉ tạo một phiếu thu.
 - Dữ liệu cũ không ghi đè số dư mới trên máy chủ.
 - Biểu mẫu báo đơn đã lưu/cọc chưa ghi nhận và thử lại cọc mà không tạo lại đơn.
 - Nút “In phiếu thu” gọi in; nội dung không bị giới hạn chiều cao của modal khi xuất PDF.
 
-## Deploying Firestore rules
+## Lock-free financial writes
 
-In Firebase Console, select the database configured by the application. Compare the deployed rules and update the `match /payment_idempotency/{idempotencyKey}` block from `firestore.rules` alongside the application changes.
-
-The new block permits individual lock reads and completed locks created with the corresponding receipt or delivery in the same transaction. Lock updates, deletion, listing, and standalone processing locks are denied.
-
-Compare other collection rules before replacing the entire deployed rules file. Verify permissions and reconcile existing records before recording real payments.
-
-Firebase documentation: [transactions](https://firebase.google.com/docs/firestore/manage-data/transactions), [rules testing](https://firebase.google.com/docs/firestore/security/test-rules-emulator).
+Payments and deliveries no longer read or write `payment_idempotency`. No deployment of lock rules is required. The regression test denies lock access and verifies the full deposit, delivery and settlement workflow without creating locks. Receipt and balance writes remain atomic; concurrent stale writes are rejected. Existing local receipt checks still avoid resubmitting an already cached payment.

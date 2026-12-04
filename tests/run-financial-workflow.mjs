@@ -57,12 +57,14 @@ try {
   await page.evaluate(() => window.qa.seed('QA-DENIED'));
   const deniedLockRules = rules.replace(/match \/payment_idempotency\/\{idempotencyKey\} \{[\s\S]*?\n    \}/, '');
   await setRules(deniedLockRules);
-  await assert.rejects(page.evaluate(() => window.qa.deposit('QA-DENIED-LOCK')), /payment_idempotency/);
-  const coverage = await fetch(`${emulator}/emulator/v1/projects/${project}:ruleCoverage.html`);
-  await fs.writeFile('.tmp/qa-denied-lock-rule-coverage.txt', await coverage.text());
+  assert.equal(await page.evaluate(() => window.qa.deposit('QA-DENIED-LOCK')), 7500000);
+  await page.evaluate(() => window.qa.delivery());
+  assert.deepEqual(await page.evaluate(() => window.qa.settle()), { paid: 18000000, debt: 0, receipts: 2 });
   await setRules(rules);
-  await page.evaluate(() => window.qa.verifyNoMoney('QA-DENIED-LOCK'));
-  console.log('PASS missing lock rule denies the same path; no money/lock written');
+  await page.evaluate(() => window.qa.verifyNoLocks());
+  console.log('PASS deposit, delivery and settlement succeed without lock permissions or lock records');
+  await clearDatabase();
+  await page.evaluate(() => window.qa.seed('QA-DENIED-PAYMENT'));
 
   const deniedPaymentRules = rules.replace(/match \/payments\/\{paymentId\} \{[\s\S]*?\n    \}/, 'match /payments/{paymentId} { allow read: if true; allow write: if false; }');
   await setRules(deniedPaymentRules);

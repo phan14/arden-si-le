@@ -61,12 +61,18 @@ const qa = {
     const lock = await getDocFromServer(doc(db, 'payment_idempotency', encodeURIComponent(key)));
     check(!lock.exists(), 'Rejected payment left a lock');
   },
+  async verifyNoLocks() {
+    const response = await fetch('http://127.0.0.1:8085/v1/projects/demo-arden-qa/databases/(default)/documents/payment_idempotency', { headers: { Authorization: 'Bearer owner' } });
+    check(response.ok, 'Could not inspect emulator locks');
+    const result = await response.json();
+    check(!result.documents?.length, 'Workflow created a lock');
+  },
   async concurrent() {
     const input = paymentInput(7500000, 'QA-CONCURRENT');
-    const outcomes = await Promise.all([recordOrderPayment(input), recordOrderPayment(input)]);
+    const outcomes = await Promise.allSettled([recordOrderPayment(input), recordOrderPayment(input)]);
     const remote = await getDocFromServer(doc(db, 'orders', order.id));
     check(remote.data()?.paidAmount === 7500000, 'Duplicate receipt charged twice');
-    check(outcomes.some((r) => r.deduplicated), 'Second request not deduplicated');
+    check(outcomes.filter((r) => r.status === 'fulfilled').length === 1, 'Expected one commit and one stale-write rejection');
   },
   async stale() {
     await setDoc(doc(db, 'orders', order.id), { paidAmount: 100, deposit: 100, updatedAt: '2026-12-04T01:00:00.000Z' }, { merge: true });
