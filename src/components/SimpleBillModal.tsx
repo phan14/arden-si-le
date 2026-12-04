@@ -19,7 +19,7 @@ import {
   FileDown,
   Banknote,
 } from 'lucide-react';
-import { Order } from '../types/order';
+import { Order, DeliveryRecord } from '../types/order';
 import { formatVND, formatNumber } from '../utils/orderCalculations';
 import { exportElementToPdf, printElementSafely } from '../utils/printPdfUtils';
 import {
@@ -34,6 +34,7 @@ interface SimpleBillModalProps {
   isOpen: boolean;
   onClose: () => void;
   orders: Order[];
+  deliveries?: DeliveryRecord[];
   initialSelectedOrder?: Order | null;
   customerName?: string;
   onQuickConfirmPayment?: (ordersToSettle: Order[]) => void;
@@ -63,6 +64,7 @@ export const SimpleBillModal: React.FC<SimpleBillModalProps> = ({
   isOpen,
   onClose,
   orders,
+  deliveries = [],
   initialSelectedOrder,
   customerName,
   onQuickConfirmPayment,
@@ -84,7 +86,7 @@ export const SimpleBillModal: React.FC<SimpleBillModalProps> = ({
     return orders.length > 0 ? [orders[orders.length - 1].id] : [];
   });
 
-  const [includeVat, setIncludeVat] = useState<boolean>(true);
+  const includeVat = true; // Receipt follows the saved dispatch, never changes tax itself.
   const [bankInfo, setBankInfo] = useState<{
     bankName: string;
     accountNumber: string;
@@ -203,7 +205,7 @@ export const SimpleBillModal: React.FC<SimpleBillModalProps> = ({
       const orderVat =
         o.deliveredQty > 0
           ? o.vatAmount || 0
-          : Math.round(amount * (o.vatRate ?? 0.08));
+          : 0;
       totalVat += orderVat;
       deposit += Number(o.paidAmount ?? o.deposit ?? 0);
     });
@@ -221,6 +223,14 @@ export const SimpleBillModal: React.FC<SimpleBillModalProps> = ({
       amountToPay,
     };
   }, [selectedOrders, includeVat]);
+
+  const receiptVatRates = Array.from(new Set(selectedOrders.flatMap((order) => {
+    if (!order.deliveredQty || !order.vatAmount) return [];
+    const lines = deliveries.filter((delivery) => !delivery.isVoided).flatMap((delivery) => delivery.items)
+      .filter((item) => item.orderId === order.id && item.vatRate > 0);
+    return lines.length ? lines.map((item) => `${Number((item.vatRate * 100).toFixed(2))}%`)
+      : order.deliveryVatAmount === undefined ? [`${Number((order.vatRate * 100).toFixed(2))}%`] : ['theo phiếu giao'];
+  }))).join(', ');
 
   if (!isOpen) return null;
 
@@ -342,7 +352,7 @@ Chi tiết các đơn hàng:
 ${itemsText}
 ------------------------------------------
 Cộng tiền hàng (${selectedOrders.length} đơn): ${formatVND(billSummary.subtotal)}${
-      includeVat ? `\nThuế VAT: ${formatVND(billSummary.vatAmount)}` : ''
+      includeVat ? `\nThuế VAT ${receiptVatRates ? `(${receiptVatRates})` : '(không cộng)'}: ${formatVND(billSummary.vatAmount)}` : ''
     }
 Tổng cộng: ${formatVND(billSummary.grandTotal)}
 ${billSummary.deposit > 0 ? `Đã cọc trước: -${formatVND(billSummary.deposit)}\n` : ''}👉 CÒN LẠI CẦN THANH TOÁN: ${formatVND(billSummary.amountToPay)}
@@ -589,15 +599,7 @@ Xưởng May Thời Trang Thiên Ân xin chân thành cảm ơn Quý khách!`;
 
               {/* VAT Checkbox & Config STK */}
               <div className="flex items-center justify-between bg-white px-2.5 py-1.5 rounded-xl border border-slate-200">
-                <label className="flex items-center gap-1.5 cursor-pointer text-slate-700 font-semibold select-none text-xs">
-                  <input
-                    type="checkbox"
-                    checked={includeVat}
-                    onChange={(e) => setIncludeVat(e.target.checked)}
-                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-500 w-3.5 h-3.5"
-                  />
-                  <span>Tính VAT</span>
-                </label>
+                <span className="text-xs text-slate-600">VAT theo yêu cầu đã chọn lúc giao hàng. Đặt hàng / thu cọc chưa cộng VAT.</span>
 
                 <button
                   type="button"
@@ -948,7 +950,7 @@ Xưởng May Thời Trang Thiên Ân xin chân thành cảm ơn Quý khách!`;
                     {includeVat && (
                       <tr className="text-xs">
                         <td colSpan={2} className="py-0.5 text-slate-600 font-medium">
-                          Thuế VAT tổng hợp:
+                          Thuế VAT {receiptVatRates ? `(${receiptVatRates})` : '(không cộng)'}:
                         </td>
                         <td colSpan={3} className="py-0.5 text-right font-mono text-slate-700 pr-2">
                           {formatVND(billSummary.vatAmount)}

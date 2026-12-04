@@ -13,7 +13,7 @@ export interface FinancialWrite {
 const guardedFields = [
   'updatedAt', 'version', 'paidAmount', 'deposit', 'deliveredQty', 'orderQty',
   'unitPrice', 'vatRate', 'items', 'customerCode', 'customerName', 'totalAmount',
-  'remainingDebt', 'isVoided', 'usedAmount', 'remainingAmount', 'status',
+  'remainingDebt', 'isVoided', 'usedAmount', 'remainingAmount', 'status', 'deliveryVatAmount',
 ];
 
 function canonical(value: any): string {

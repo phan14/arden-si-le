@@ -86,6 +86,7 @@ export interface Order {
   actualTotal: number; // Thành tiền (thực giao) trước thuế = sum(deliveredQty * unitPrice)
   adjustmentAmount?: number; // Tổng điều chỉnh tăng (+) / giảm (-) công nợ sau giao hàng
   deliveredTotalWithVat?: number; // Giá trị phải thu trên hàng thực giao (+Thuế VAT + Điều chỉnh)
+  deliveryVatAmount?: number; // Accumulated VAT from actual deliveries, preserving each dispatch's choice.
   vatRate: number; // 0, 0.08 (8%), 0.10 (10%), 0.13 (13%)
   vatAmount: number; // Tiền thuế VAT (chỉ tính trên hàng thực giao nếu đã giao > 0, ngược lại = 0)
   totalWithVat: number; // Tổng tiền phải thu thực tế (+Thuế + Điều chỉnh)
@@ -191,6 +192,7 @@ export interface DeliveryRecord {
   subtotal: number; // Thành tiền hàng thực giao trước thuế
   vatRate: number;
   vatAmount: number;
+  invoiceRequested?: boolean;
   totalAmount: number; // Tổng giá trị phải thu của lần giao hàng này (+VAT + điều chỉnh)
   originalTotalAmount?: number; // Giá trị giao hàng ban đầu trước trả hàng/điều chỉnh
   adjustmentAmount?: number; // Điều chỉnh tăng/giảm giá trị phiếu giao

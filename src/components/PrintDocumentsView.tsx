@@ -674,8 +674,8 @@ Số lượng: ${formatNumber(currentOrder.orderQty)} cái
               const displayList = sameCustomerOrders.length > 1 ? sameCustomerOrders : [currentOrder];
               const totalQty = displayList.reduce((sum, o) => sum + (o.orderQty || 0), 0);
               const subtotal = displayList.reduce((sum, o) => sum + (o.estimatedTotal || (o.orderQty * o.unitPrice)), 0);
-              const vatRate = currentOrder.vatRate ?? 0.08;
-              const vatAmount = Math.round(subtotal * vatRate);
+              // Order/deposit proposal excludes VAT; choose VAT at dispatch.
+              const vatAmount = 0;
               const grandTotal = subtotal + vatAmount;
               const depositAmount = Math.round(grandTotal * 0.5);
 
@@ -744,7 +744,7 @@ Số lượng: ${formatNumber(currentOrder.orderQty)} cái
                       </tr>
                       <tr className="bg-slate-50 text-xs">
                         <td colSpan={7} className="py-1.5 px-3 text-right font-medium text-slate-700">
-                          Thuế suất giá trị gia tăng VAT ({(vatRate * 100).toFixed(0)}%):
+                          Chưa cộng VAT — xác định khi giao hàng:
                         </td>
                         <td className="py-1.5 px-3 text-right font-mono">
                           {formatVND(vatAmount)}
@@ -752,7 +752,7 @@ Số lượng: ${formatNumber(currentOrder.orderQty)} cái
                       </tr>
                       <tr className="bg-slate-100 font-extrabold text-xs border-t-2 border-slate-300">
                         <td colSpan={7} className="py-2.5 px-3 text-right uppercase tracking-wider text-blue-900 text-xs sm:text-sm">
-                          TỔNG GIÁ TRỊ THANH TOÁN (+VAT):
+                          GIÁ TRỊ ĐẶT HÀNG (CHƯA VAT):
                         </td>
                         <td className="py-2.5 px-3 text-right font-mono text-blue-900 text-sm sm:text-base">
                           {formatVND(grandTotal)}

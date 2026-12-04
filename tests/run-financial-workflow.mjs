@@ -133,6 +133,42 @@ try {
   await page.waitForFunction(() => Boolean(window.qa.savedDelivery()));
   assert.equal((await page.evaluate(() => window.qa.savedDelivery())).deliveryDate, '2026-12-18');
   console.log('PASS Kanban quick delivery preserves the selected delivery date');
+  for (const [requested, rate] of [[false, 0.08], [true, 0], [true, 0.08], [true, 0.1]]) {
+    await clearDatabase();
+    await page.evaluate(() => window.qa.seed('QA-VAT'));
+    const amounts = await page.evaluate(({ requested, rate }) => window.qa.vatScenario(requested, rate), { requested, rate });
+    assert.equal(amounts.vat, requested ? 18000000 * rate : 0);
+    await page.evaluate(() => window.qa.mountReceipt());
+    const breakdown = page.getByTestId('receipt-vat-breakdown');
+    await breakdown.waitFor();
+    assert.ok((await breakdown.innerText()).includes(requested ? `VAT (${rate * 100}%)` : 'không cộng VAT'));
+    await page.evaluate(() => window.qa.mountBill());
+    await page.getByText(rate > 0 && requested ? `Thuế VAT (${rate * 100}%):` : 'Thuế VAT (không cộng):', { exact: true }).waitFor();
+  }
+  console.log('PASS no VAT before dispatch; optional 0/8/10 percent VAT; deposit offset; settlement and receipt breakdown');
+
+  await clearDatabase();
+  await page.evaluate(() => window.qa.seed('QA-MIXED-VAT'));
+  await page.evaluate(() => window.qa.mixedVat());
+  console.log('PASS mixed-rate partial deliveries preserve prior VAT; adjustment, void and return remove only their own VAT');
+
+  for (const mode of ['partial', 'kanban']) {
+    await clearDatabase();
+    await page.evaluate(() => window.qa.seed('QA-UI-VAT'));
+    await page.evaluate((mode) => mode === 'partial' ? window.qa.mountDeliveryForm() : window.qa.mountKanban(), mode);
+    if (mode === 'kanban') await page.locator('button[title="Xuất hàng đợt này"]:visible').click();
+    await page.locator('input[type=date]').fill('2026-12-18');
+    await page.getByLabel('Khách yêu cầu xuất hóa đơn VAT').check();
+    await page.getByLabel('Thuế suất VAT khi giao hàng').selectOption('0.1');
+    if (mode === 'partial') await page.getByRole('button', { name: 'Giao đủ SL còn thiếu', exact: true }).click();
+    await page.getByRole('button', { name: mode === 'partial' ? 'Xác Nhận Lập Phiếu Giao Hàng' : 'Xác Nhận Xuất Đợt', exact: true }).click();
+    await page.waitForFunction(() => Boolean(window.qa.savedDelivery()));
+    const dispatch = await page.evaluate(() => window.qa.savedDelivery());
+    assert.equal(dispatch.invoiceRequested, true);
+    assert.equal(dispatch.vatRate, 0.1);
+    assert.equal(dispatch.vatAmount, 1800000);
+  }
+  console.log('PASS both dispatch forms submit the selected invoice request and VAT rate');
 } finally {
   await setRules(rules);
   await context.close();

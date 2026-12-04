@@ -775,7 +775,8 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
         deliveredQty: Number(formData.deliveredQty) || 0,
         unitPrice: Number(formData.unitPrice) || 0,
         newPrice: formData.newPrice || '',
-        vatRate: Number(formData.vatRate) ?? 0.08,
+        vatRate: isEditing ? Number(formData.vatRate) || 0 : 0,
+        deliveryVatAmount: isEditing ? orderToEdit?.deliveryVatAmount : 0,
         notes: formData.notes || '',
         inputStatus: (formData.inputStatus as Order['inputStatus']) || 'Đang SX',
         productionStage:
@@ -788,7 +789,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
         lastPaidAt: isEditing ? formData.lastPaidAt : undefined,
         year,
         month,
-        vatInvoiceStatus: (formData.vatInvoiceStatus as Order['vatInvoiceStatus']) || 'Chờ xuất gộp',
+        vatInvoiceStatus: isEditing ? (formData.vatInvoiceStatus as Order['vatInvoiceStatus']) || 'Chưa xuất' : 'Chưa xuất',
         fabricSource: formData.fabricSource,
       };
 
@@ -1691,17 +1692,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
 
               <div>
                 <label className="block text-[11px] font-bold text-slate-700 mb-1.5">Thuế suất VAT</label>
-                <select
-                  disabled={isEditing && operatorRole === 'STAFF' && (Number(orderToEdit?.deliveredQty) || 0) > 0}
-                  value={String(formData.vatRate ?? 0.08)}
-                  onChange={(e) => setFormData({ ...formData, vatRate: parseFloat(e.target.value) })}
-                  className="w-full px-3 py-2.5 bg-white disabled:bg-slate-100 border border-slate-300 rounded-xl text-xs font-bold"
-                >
-                  <option value="0">0% (Không VAT / Lẻ)</option>
-                  <option value="0.08">8% (VAT chuẩn)</option>
-                  <option value="0.1">10% (VAT 10%)</option>
-                  <option value="0.13">13% (VAT Đợt 1)</option>
-                </select>
+                <p className="text-xs text-slate-600 py-2">Chưa cộng VAT khi đặt hàng / thu cọc. Chọn xuất hóa đơn và thuế suất lúc giao hàng.</p>
               </div>
 
               <div className="sm:col-span-2">
@@ -2012,7 +2003,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
 
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
               <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
-                <span className="text-[10px] text-slate-400 block uppercase">Giá trị đặt (+VAT)</span>
+                <span className="text-[10px] text-slate-400 block uppercase">Giá trị đặt (chưa VAT)</span>
                 <strong className="font-mono text-white text-sm">{formatVND(autoCalculations.estimatedTotalWithVat)}</strong>
               </div>
               <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
@@ -2020,7 +2011,7 @@ export const OrderFormModal: React.FC<OrderFormModalProps> = ({
                 <strong className="font-mono text-emerald-400 text-sm">{formatVND(autoCalculations.actualTotal)}</strong>
               </div>
               <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">
-                <span className="text-[10px] text-slate-400 block uppercase">VAT thực giao ({Math.round((formData.vatRate ?? 0.08) * 100)}%)</span>
+                <span className="text-[10px] text-slate-400 block uppercase">VAT các đợt giao</span>
                 <strong className="font-mono text-blue-200 text-sm">{formatVND(autoCalculations.vatAmount)}</strong>
               </div>
               <div className="bg-white/5 p-2.5 rounded-xl border border-white/10">

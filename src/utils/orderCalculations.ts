@@ -370,14 +370,16 @@ export function recalculateOrder(order: Partial<Order>): Partial<Order> {
       : rawUnitPrice
     : rawUnitPrice;
 
-  const estimatedVat = isCancelled ? 0 : Math.round(estimatedTotal * vatRate);
+  const estimatedVat = 0; // VAT is selected at dispatch, never charged on an order/deposit.
   const estimatedTotalWithVat = isCancelled ? 0 : estimatedTotal + estimatedVat;
 
   const adjustmentAmount = isCancelled ? 0 : Math.round(Number(order.adjustmentAmount) || 0);
 
   // SECTION IX PRINCIPLE: ONLY record receivable value & debt for actually delivered goods!
   // Undelivered quantities have 0 delivered receivable and 0 debt until delivered.
-  const deliveredVat = isCancelled || deliveredQty <= 0 ? 0 : Math.round(actualTotal * vatRate);
+  const deliveredVat = isCancelled || deliveredQty <= 0 ? 0
+    : order.deliveryVatAmount !== undefined ? Math.max(0, Math.round(order.deliveryVatAmount))
+    : Math.round(actualTotal * vatRate); // Preserve existing deliveries until next dispatch.
   const deliveredTotalWithVat =
     isCancelled || deliveredQty <= 0
       ? 0

@@ -12,6 +12,7 @@ import { OrderDepositPendingError } from '../src/utils/orderSaveError';
 import { PartialDeliveryModal } from '../src/components/PartialDeliveryModal';
 import { LedgerDetailModal } from '../src/components/LedgerDetailModal';
 import { ProductionKanbanView } from '../src/components/ProductionKanbanView';
+import { SimpleBillModal } from '../src/components/SimpleBillModal';
 import '../src/index.css';
 
 if (app.options.projectId !== 'demo-arden-qa') throw new Error('QA must use the emulator project');
@@ -34,6 +35,45 @@ const paymentInput = (amount: number, key: string) => ({ order: getLocalCachedOr
 
 const qa = {
   seed,
+  async vatScenario(requested: boolean, rate: number) {
+    order = recalculateOrder({ ...order, vatRate: 0.08 });
+    await setDoc(doc(db, 'orders', order.id), stripUndefined(order));
+    setLocalCachedOrders([order]);
+    check(order.estimatedTotalWithVat === 18000000, 'Order estimate includes VAT before dispatch');
+    await recordOrderPayment(paymentInput(7500000, 'QA-VAT-DEPOSIT'));
+    check(getLocalCachedOrders()[0].vatAmount === 0, 'Deposit charged VAT');
+    const dispatch = await createDeliveryBatch({ deliveryDate: '2026-12-18', confirmedBy: 'QA', invoiceRequested: requested, vatRate: rate, lines: [{ orderId: order.id, deliverQty: 120 }] });
+    const vat = requested ? Math.round(18000000 * rate) : 0;
+    check(dispatch.delivery.vatAmount === vat, 'Dispatch VAT mismatch');
+    check(dispatch.delivery.remainingDebt === 10500000 + vat, 'Dispatch debt mismatch');
+    check(dispatch.updatedOrders[0].vatAmount === vat, 'Order VAT mismatch');
+    check(dispatch.updatedOrders[0].remainingDebt === 10500000 + vat, 'Order debt mismatch');
+    await recordOrderPayment(paymentInput(10500000 + vat, 'QA-VAT-BALANCE'));
+    check(getLocalCachedOrders()[0].remainingDebt === 0, 'Settlement still has debt');
+    check(getLocalCachedDeliveries()[0].remainingDebt === 0, 'Dispatch still has debt');
+    return { vat, total: dispatch.delivery.totalAmount };
+  },
+  async mixedVat() {
+    const { adjustOrVoidDeliveryBatch } = await import('../src/services/deliveryService');
+    const dispatches = [];
+    for (const [index, rate] of [0, 0.08, 0.1].entries()) {
+      dispatches.push((await createDeliveryBatch({ deliveryDate: '2026-12-18', confirmedBy: 'QA', invoiceRequested: rate > 0, vatRate: rate, idempotencyKey: `QA-MIXED-${index}`, lines: [{ orderId: order.id, deliverQty: 40 }] })).delivery);
+    }
+    check(getLocalCachedOrders()[0].vatAmount === 1080000, 'Later VAT retroactively changed earlier dispatch');
+    check(getLocalCachedOrders()[0].remainingDebt === 19080000, 'Mixed-rate order debt mismatch');
+    await adjustOrVoidDeliveryBatch({ deliveryId: dispatches[1].id, mode: 'adjust', confirmedBy: 'QA', reason: 'QA adjust', adjustedLines: [{ orderId: order.id, newDeliverQty: 20 }] });
+    check(getLocalCachedOrders()[0].vatAmount === 840000, 'Adjustment did not update accumulated VAT');
+    await adjustOrVoidDeliveryBatch({ deliveryId: dispatches[2].id, mode: 'void', confirmedBy: 'QA', reason: 'QA void' });
+    check(getLocalCachedOrders()[0].vatAmount === 240000, 'Void did not remove only its own VAT');
+    check(getLocalCachedOrders()[0].remainingDebt === 9240000, 'Debt after adjustment/void mismatch');
+    const { recordSalesReturn } = await import('../src/services/paymentService');
+    const returned = await recordSalesReturn({ orderId: order.id, lines: [{ returnQty: 20 }], confirmedBy: 'QA', role: 'ADMIN', reason: 'QA VAT return' });
+    check(getLocalCachedOrders()[0].vatAmount === 0, 'Return retained VAT from returned goods');
+    check(returned.returnRecord.returnedValueWithVat === 3240000, 'Return amount omitted original dispatch VAT');
+  },
+  mountBill() {
+    root.render(<SimpleBillModal isOpen orders={getLocalCachedOrders()} deliveries={getLocalCachedDeliveries()} onClose={() => {}} />);
+  },
   async deposit(key = 'QA-DEPOSIT') { result = await recordOrderPayment(paymentInput(7500000, key)); return result.updatedOrder.paidAmount; },
   async delivery() {
     const result = await createDeliveryBatch({ deliveryDate: '2026-12-18', confirmedBy: 'QA warehouse', allowOverDelivery: true, lines: [{ orderId: order.id, deliverQty: 120 }], idempotencyKey: 'QA-DELIVERY' });

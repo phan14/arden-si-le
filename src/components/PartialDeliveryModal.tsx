@@ -1,3 +1,4 @@
+import { DeliveryVatFields } from './DeliveryVatFields';
 import React, { useState, useMemo, useRef } from 'react';
 import { toPng } from 'html-to-image';
 import {
@@ -51,6 +52,8 @@ interface PartialDeliveryModalProps {
   operator?: OperatorSession;
   onCreateDeliveryBatch: (payload: {
     idempotencyKey?: string;
+    invoiceRequested?: boolean;
+    vatRate?: number;
     deliveryDate: string;
     driverName?: string;
     confirmedBy: string;
@@ -80,6 +83,8 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
   const [deliveryDate, setDeliveryDate] = useState<string>(() =>
     new Date().toISOString().slice(0, 10)
   );
+  const [invoiceRequested, setInvoiceRequested] = useState(false);
+  const [deliveryVatRate, setDeliveryVatRate] = useState(0.08);
   const [driverName, setDriverName] = useState<string>('');
   const [confirmedBy, setConfirmedBy] = useState<string>(
     () => operator?.name || 'Quản lý kho'
@@ -101,6 +106,7 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
   React.useEffect(() => {
     setRowsPage(1);
     setPastDelPage(1);
+    setInvoiceRequested(false);
   }, [selectedCustomer]);
 
   const customerList = useMemo(() => {
@@ -133,7 +139,7 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
   const deliverableRows = useMemo<DeliverableRow[]>(() => {
     const rows: DeliverableRow[] = [];
     customerOrders.forEach((o) => {
-      const vatRate = o.vatRate ?? 0.08;
+      const vatRate = invoiceRequested ? deliveryVatRate : 0;
       if (Array.isArray(o.items) && o.items.length > 0) {
         o.items.forEach((it) => {
           const prev = it.deliveredQty || 0;
@@ -178,7 +184,7 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
       }
     });
     return rows;
-  }, [customerOrders]);
+  }, [customerOrders, invoiceRequested, deliveryVatRate]);
 
   const customerPastDeliveries = useMemo(() => {
     return deliveries.filter(
@@ -281,13 +287,15 @@ export const PartialDeliveryModal: React.FC<PartialDeliveryModalProps> = ({
         deliverQty: deliverQuantities[r.rowKey] || 0,
       }));
 
-      const fingerprint = JSON.stringify({ deliveryDate, lines, selectedCustomer });
+      const fingerprint = JSON.stringify({ deliveryDate, lines, selectedCustomer, invoiceRequested, deliveryVatRate });
       if (pendingDelivery.current?.fingerprint !== fingerprint) {
         pendingDelivery.current = { fingerprint, key: crypto.randomUUID() };
       }
       const created = await onCreateDeliveryBatch({
         idempotencyKey: pendingDelivery.current.key,
         deliveryDate,
+        invoiceRequested,
+        vatRate: deliveryVatRate,
         driverName: driverName.trim() || undefined,
         confirmedBy: confirmedBy.trim() || 'Quản lý kho',
         note: deliveryNote.trim() || undefined,
@@ -595,7 +603,8 @@ ${deliveryNote ? `Ghi chú: ${deliveryNote}\n` : ''}Kính mong Quý khách kiể
               </span>
             </div>
 
-            <div className="overflow-x-auto">
+            <DeliveryVatFields requested={invoiceRequested} rate={deliveryVatRate} onRequestedChange={setInvoiceRequested} onRateChange={setDeliveryVatRate} />
+              <div className="overflow-x-auto">
               <table className="w-full text-xs text-left border-collapse">
                 <thead>
                   <tr className="bg-slate-50 text-slate-700 font-bold text-[10px] uppercase border-b border-slate-200">

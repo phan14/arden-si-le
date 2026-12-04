@@ -1875,7 +1875,7 @@ export async function recordSalesReturn(input: {
     });
   }
 
-  const returnedValueWithVat = returnedSubtotal + returnedVat;
+  let returnedValueWithVat = returnedSubtotal + returnedVat;
   ord.returnedQty = (ord.returnedQty || 0) + totalReturnedQty;
 
   // Reduce active DeliveryRecords (and their items!) belonging to this order newest-first so partial returns remain exact
@@ -1981,6 +1981,20 @@ export async function recordSalesReturn(input: {
     touchedDeliveryIds.push(del.id);
   }
 
+  if (ord.deliveryVatAmount !== undefined) {
+    // Use the tax actually removed from the original dispatches, including mixed rates.
+    returnedVat = orderDeliveries.reduce((sum, delivery) => sum + delivery.vatAmount
+      - (deliveryMap.get(delivery.id)?.vatAmount ?? delivery.vatAmount), 0);
+    ord.deliveryVatAmount = Math.max(0, ord.deliveryVatAmount - returnedVat);
+    returnedValueWithVat = returnedSubtotal + returnedVat;
+    returnItemsSummary.forEach((item) => {
+      item.lineValueWithVat = orderDeliveries.reduce((sum, delivery) => {
+        const matches = (line: DeliveryRecord['items'][number]) => line.orderId === ord.id && line.orderItemId === item.orderItemId;
+        return sum + delivery.items.filter(matches).reduce((total, line) => total + line.lineTotalWithVat, 0)
+          - (deliveryMap.get(delivery.id) || delivery).items.filter(matches).reduce((total, line) => total + line.lineTotalWithVat, 0);
+      }, 0);
+    });
+  }
   allDeliveries = allDeliveries.map((d) => deliveryMap.get(d.id) || d);
   setLocalCachedDeliveries(allDeliveries);
   for (const did of touchedDeliveryIds) {

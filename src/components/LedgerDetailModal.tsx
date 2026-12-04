@@ -218,6 +218,8 @@ export const LedgerDetailModal: React.FC<LedgerDetailModalProps> = ({
 
   const renderPaymentDetail = (tx: PaymentTransaction) => {
     const linkedAllocs = paymentAllocations.filter((a) => a.paymentId === tx.id);
+    const receiptDeliveries = tx.kind === 'deposit' ? [] : deliveries.filter((delivery) =>
+      !delivery.isVoided && linkedAllocs.some((allocation) => allocation.deliveryId === delivery.id));
     const linkedAdvances = customerAdvances.filter((a) => a.paymentId === tx.id);
     const orderIdsList =
       tx.orderIds && tx.orderIds.length > 0
@@ -290,6 +292,20 @@ export const LedgerDetailModal: React.FC<LedgerDetailModalProps> = ({
           </div>
         </div>
 
+        {tx.kind === 'deposit' ? <p className="text-sm text-slate-600">Thu cọc / trả trước — chưa tính VAT. VAT được xác định khi giao hàng theo yêu cầu xuất hóa đơn.</p> : receiptDeliveries.length > 0 && (
+          <div className="space-y-3 text-sm" data-testid="receipt-vat-breakdown">
+            <h3 className="font-bold">Tiền hàng và VAT của các phiếu giao được thanh toán</h3>
+            {receiptDeliveries.map((delivery) => <div key={delivery.id} className="rounded-lg border p-3 space-y-1">
+              <div className="font-semibold">{delivery.deliveryNumber}</div>
+              <div>Tiền hàng: {formatVND(delivery.subtotal)}</div>
+              <div>{delivery.invoiceRequested || delivery.vatAmount > 0 ? `VAT (${Number((delivery.vatRate * 100).toFixed(2))}%): ${formatVND(delivery.vatAmount)}` : 'Không yêu cầu xuất hóa đơn — không cộng VAT'}</div>
+              <div className="font-semibold">Tổng phải trả: {formatVND(delivery.totalAmount)}</div>
+              <div>Đã thu / cấn cọc: {formatVND(delivery.paidAmount)}</div>
+              <div>Còn nợ hiện tại: {formatVND(delivery.remainingDebt)}</div>
+            </div>)}
+            <p className="text-xs text-slate-500">VAT tính trên tiền hàng giao, không cộng thêm vào số tiền thực nhận của phiếu thu.</p>
+          </div>
+        )}
         {/* Financial Breakdown Grid */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200">

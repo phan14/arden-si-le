@@ -1052,6 +1052,8 @@ export default function App() {
 
   const handleCreateDeliveryBatch = async (payload: {
     idempotencyKey?: string;
+    invoiceRequested?: boolean;
+    vatRate?: number;
     deliveryDate: string;
     driverName?: string;
     confirmedBy: string;
@@ -1161,7 +1163,7 @@ export default function App() {
     note: string;
   }) => {
     const res = await recordOrderPayment({
-      order: payload.order,
+      order: getLocalCachedOrders().find((order) => order.id === payload.order.id) || payload.order,
       amount: payload.amount,
       method: payload.method,
       paidAt: payload.paidAt,
@@ -2001,6 +2003,7 @@ export default function App() {
 
       {/* Simple Payment Bill Modal */}
       <SimpleBillModal
+        deliveries={deliveries}
         isOpen={isBillModalOpen}
         onClose={() => setIsBillModalOpen(false)}
         orders={orders}

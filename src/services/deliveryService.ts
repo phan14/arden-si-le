@@ -133,6 +133,8 @@ export interface CreateDeliveryLineInput {
 }
 
 export interface CreateDeliveryBatchInput {
+  invoiceRequested?: boolean;
+  vatRate?: number;
   deliveryDate: string;
   deliveredAt?: string;
   driverName?: string;
@@ -235,7 +237,10 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
     }
 
     const deliverNow = Math.round(Number(line.deliverQty) || 0);
-    const vatRate = ord.vatRate ?? 0.08;
+    const vatRate = input.invoiceRequested ? Number(input.vatRate ?? 0.08) : 0;
+    if (!Number.isFinite(vatRate) || vatRate < 0 || vatRate > 1) {
+      throw new Error('Thuế suất VAT không hợp lệ.');
+    }
 
     if (Array.isArray(ord.items) && ord.items.length > 0 && line.orderItemId) {
       let itemsList = clonedOrderItems.get(ord.id);
@@ -338,7 +343,7 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
   const deliveryNumber = generateNextDeliveryNumber(deliveryDate, existingDeliveries);
   const totalAmount = subtotal + vatAmountTotal;
   const effectiveVatRate =
-    subtotal > 0 ? Number((vatAmountTotal / subtotal).toFixed(4)) : 0.08;
+    input.invoiceRequested ? Number(input.vatRate ?? 0.08) : 0;
 
   const firstOrder = orderMap.get(Array.from(touchedOrderIds)[0] || '');
   const paymentDueBase: 'delivery_date' | 'vat_invoice_date' | 'order_date' =
@@ -374,6 +379,7 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
     totalQty,
     subtotal,
     vatRate: effectiveVatRate,
+    invoiceRequested: Boolean(input.invoiceRequested),
     vatAmount: vatAmountTotal,
     totalAmount,
     originalTotalAmount: totalAmount,
@@ -471,6 +477,11 @@ export async function createDeliveryBatch(input: CreateDeliveryBatchInput): Prom
     const mutatedItems = clonedOrderItems.get(oid);
     const provisionalOrder = recalculateOrder({
       ...rawOrd,
+      vatInvoiceStatus: input.invoiceRequested ? 'Chờ xuất gộp' : rawOrd.vatInvoiceStatus,
+      deliveryVatAmount: (allOrders.find((o) => o.id === oid)?.deliveryVatAmount
+        ?? allOrders.find((o) => o.id === oid)?.vatAmount ?? 0)
+        + deliveryItems.filter((item) => item.orderId === oid)
+          .reduce((sum, item) => sum + item.lineTotalWithVat - item.lineSubtotal, 0),
       items: mutatedItems || rawOrd.items,
       notes: rawOrd.notes
         ? `${rawOrd.notes} | [${deliveryNumber}: giao ${
@@ -716,6 +727,10 @@ export async function adjustOrVoidDeliveryBatch(input: {
     const allDel = o.deliveryStatus === 'Đã giao đủ';
     const finalized = recalculateOrder({
       ...o,
+      deliveryVatAmount: Math.max(0, (allOrders.find((order) => order.id === oid)?.deliveryVatAmount
+        ?? allOrders.find((order) => order.id === oid)?.vatAmount ?? 0)
+        - targetDel.items.filter((item) => item.orderId === oid).reduce((sum, item) => sum + item.lineTotalWithVat - item.lineSubtotal, 0)
+        + (isVoidNow ? 0 : updatedItems.filter((item) => item.orderId === oid).reduce((sum, item) => sum + item.lineTotalWithVat - item.lineSubtotal, 0))),
       inputStatus: allDel ? 'Hoàn thành' : 'Đang SX',
       productionStage: allDel ? 'Giao hàng' : o.deliveredQty > 0 ? 'May xong' : 'Chưa may',
     }) as Order;

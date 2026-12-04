@@ -1,3 +1,4 @@
+import { DeliveryVatFields } from './DeliveryVatFields';
 import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   Layers,
@@ -48,6 +49,8 @@ interface ProductionKanbanViewProps {
   }) => Promise<void>;
   onOpenPaymentModal?: (order: Order) => void;
   onCreateDeliveryBatch?: (payload: {
+    invoiceRequested?: boolean;
+    vatRate?: number;
     deliveryDate: string;
     driverName?: string;
     confirmedBy: string;
@@ -105,6 +108,8 @@ export const ProductionKanbanView: React.FC<ProductionKanbanViewProps> = ({
   const [stageMenuOrderId, setStageMenuOrderId] = useState<string | null>(null);
 
   // Quick single-order delivery dialog
+  const [invoiceRequested, setInvoiceRequested] = useState(false);
+  const [deliveryVatRate, setDeliveryVatRate] = useState(0.08);
   const [quickDeliveryOrder, setQuickDeliveryOrder] = useState<Order | null>(null);
   const [quickDeliverQty, setQuickDeliverQty] = useState<number>(0);
   const [quickDeliveryDate, setQuickDeliveryDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -513,6 +518,8 @@ export const ProductionKanbanView: React.FC<ProductionKanbanViewProps> = ({
     }
     const remaining = Math.max(0, (order.orderQty || 0) - (order.deliveredQty || 0));
     setQuickDeliveryOrder(order);
+    setInvoiceRequested(false);
+    setDeliveryVatRate(0.08);
     setQuickDeliverQty(remaining > 0 ? remaining : 0);
     setQuickDepositAdd(0);
     setQuickPayMethod(order.customerType === 'Khách Lẻ' ? 'Tiền mặt' : 'Chuyển khoản');
@@ -560,6 +567,8 @@ export const ProductionKanbanView: React.FC<ProductionKanbanViewProps> = ({
       ) {
         await onCreateDeliveryBatch({
           deliveryDate: quickDeliveryDate,
+          invoiceRequested,
+          vatRate: deliveryVatRate,
           confirmedBy: 'Quản lý chuyền',
           note: quickDeliveryNote || `Xuất nhanh từ Kanban (${deliverNow} cái)`,
           allowOverDelivery: allowQuickOverDelivery && deliverNow > remainingAllowed,
@@ -1523,6 +1532,12 @@ export const ProductionKanbanView: React.FC<ProductionKanbanViewProps> = ({
                 )}
               </div>
 
+              <DeliveryVatFields requested={invoiceRequested} rate={deliveryVatRate} onRequestedChange={setInvoiceRequested} onRateChange={setDeliveryVatRate} />
+              <div className="text-sm rounded-lg border p-3 space-y-1">
+                <p>Tiền hàng đợt này: {formatVND(quickDeliverQty * quickDeliveryOrder.unitPrice)}</p>
+                {invoiceRequested && <p>VAT ({deliveryVatRate * 100}%): {formatVND(Math.round(quickDeliverQty * quickDeliveryOrder.unitPrice * deliveryVatRate))}</p>}
+                <p className="font-bold">Tổng đợt giao: {formatVND(quickDeliverQty * quickDeliveryOrder.unitPrice + (invoiceRequested ? Math.round(quickDeliverQty * quickDeliveryOrder.unitPrice * deliveryVatRate) : 0))}</p>
+              </div>
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">
                   Ngày giao hàng:
